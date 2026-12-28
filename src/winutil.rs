@@ -126,9 +126,28 @@ pub fn cursor() -> POINT {
     pt
 }
 
+/// Скрыть окно от экрана, не скрывая его для Windows: оно рисуется, но не видно.
+/// Так меню показывается сразу готовым кадром, без серого прямоугольника.
+pub fn cloak(hwnd: HWND, on: bool) {
+    let v: i32 = on as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &v as *const _ as *const _, 4);
+    }
+}
+
+/// Дождаться, пока Windows выведет на экран уже нарисованный кадр.
+pub fn dwm_flush() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
 /// Оформление окна в Windows 11: тёмная рамка, без скруглений, цвет рамки, акриловый фон.
 pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool, round: bool) {
     unsafe {
+        // Без анимации появления: Windows проигрывала её с ещё не нарисованным (серым) окном.
+        let off: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         let corner = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };

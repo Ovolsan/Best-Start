@@ -122,11 +122,17 @@ impl App {
         let accent = Field::new(self.layout.theme.accent.clone());
         self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, focus: None });
         self.place_panel();
+        // Как и меню: окно открывается уже нарисованным.
+        winutil::cloak(hwnd, true);
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         self.render_panel();
+        winutil::dwm_flush();
+        winutil::cloak(hwnd, false);
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 
     pub(crate) fn close_panel(&mut self) {

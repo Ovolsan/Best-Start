@@ -90,9 +90,17 @@ pub struct Gfx {
     /// Форматы для образцов шрифтов в настройках: шрифт → формат.
     samples: RefCell<HashMap<String, Option<IDWriteTextFormat>>>,
     families: RefCell<Option<Vec<String>>>,
+    /// Значки ярлыков в памяти: если Windows потеряет цель рисования (сон, смена видеокарты),
+    /// меню перерисуется без повторного чтения значков с диска.
+    pixels: RefCell<HashMap<String, Option<std::rc::Rc<Bgra>>>>,
 }
 
 impl Gfx {
+    /// Забыть значки в памяти, чьи ключи начинаются с `prefix`.
+    pub fn forget_pixels(&self, prefix: &str) {
+        self.pixels.borrow_mut().retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn new(font: &str) -> Result<Gfx> {
         unsafe {
             let dwrite = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -105,6 +113,7 @@ impl Gfx {
                 formats: RefCell::default(),
                 samples: RefCell::default(),
                 families: RefCell::default(),
+                pixels: RefCell::default(),
             })
         }
     }
@@ -409,7 +418,20 @@ impl Painter<'_> {
         let bmp = {
             let mut cache = self.t.bitmaps.borrow_mut();
             if !cache.contains_key(key) {
-                let made = load().and_then(|img| self.make_bitmap(&img));
+                let made = if key.starts_with("sh:") || key.starts_with("sys:") {
+                    let px = self.gfx.pixels.borrow().get(key).cloned();
+                    let px = match px {
+                        Some(p) => p,
+                        None => {
+                            let p = load().map(std::rc::Rc::new);
+                            self.gfx.pixels.borrow_mut().insert(key.to_string(), p.clone());
+                            p
+                        }
+                    };
+                    px.and_then(|img| self.make_bitmap(&img))
+                } else {
+                    load().and_then(|img| self.make_bitmap(&img))
+                };
                 cache.insert(key.to_string(), made);
             }
             cache.get(key).cloned().flatten()

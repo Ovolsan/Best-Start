@@ -43,6 +43,7 @@ const TIMER_TOAST: usize = 2;
 const TIMER_APPS: usize = 3;
 const TIMER_DEACT: usize = 4;
 const TIMER_KEEP: usize = 5;
+const TIMER_WARM: usize = 6;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
 /// Значок в трее: показать всегда (не переключать).
@@ -259,6 +260,7 @@ pub fn run(dir: PathBuf, edit: bool) -> windows::core::Result<()> {
         with_app(|a| {
             a.apply_settings();
             a.load_apps();
+            let _ = SetTimer(Some(a.hwnd), TIMER_WARM, 400, None);
             if edit {
                 a.show();
                 a.set_edit(true);
@@ -495,15 +497,22 @@ impl App {
         if let Some(t) = &self.target {
             t.resize(w as u32, h as u32, 96.0 * self.scale);
         }
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_SHOWWINDOW);
-        }
+        // Окно показываем невидимым, рисуем кадр и только потом открываем глазу:
+        // первый же видимый кадр — готовое меню, а не пустой серый прямоугольник.
         self.visible = true;
+        winutil::cloak(self.hwnd, true);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
+        if !self.render() {
+            self.render();
+        }
+        winutil::dwm_flush();
+        winutil::cloak(self.hwnd, false);
         winutil::force_foreground(self.hwnd);
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
         }
-        self.render();
         if self.apps_time.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
             self.load_apps();
         }
@@ -570,9 +579,10 @@ impl App {
         self.render();
     }
 
-    pub(crate) fn render(&mut self) {
+    /// Рисует кадр. `false` — цель рисования пришлось пересоздать, кадра нет.
+    pub(crate) fn render(&mut self) -> bool {
         if !self.visible {
-            return;
+            return true;
         }
         if self.target.is_none() {
             let (w, h) = self.size_px;
@@ -587,10 +597,38 @@ impl App {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
             }
+            return false;
         }
         unsafe {
             let _ = ValidateRect(Some(self.hwnd), None);
         }
+        true
+    }
+
+    /// Заранее рисует меню невидимым, пока его никто не открыл: значки ярлыков и шрифты
+    /// загружаются сейчас, а не при первом нажатии «Пуска».
+    fn warm(&mut self) {
+        if self.visible {
+            return;
+        }
+        let (x, y, w, h) = self.place();
+        self.size_px = (w, h);
+        if let Some(t) = &self.target {
+            t.resize(w as u32, h as u32, 96.0 * self.scale);
+        }
+        self.visible = true;
+        winutil::cloak(self.hwnd, true);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_BOTTOM), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
+        if !self.render() {
+            self.render();
+        }
+        self.visible = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        winutil::cloak(self.hwnd, false);
     }
 
     // --- Сохранение и отмена ---------------------------------------------------------------
@@ -1454,6 +1492,7 @@ impl App {
                 if let Some(t) = &self.target {
                     t.forget("sh:");
                 }
+                self.gfx.forget_pixels("sh:");
                 self.names.borrow_mut().clear();
             }
             InputFor::MenuSize => {
@@ -2459,6 +2498,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 TIMER_KEEP => {
                     with_app(|a| a.keep_tick());
+                }
+                TIMER_WARM => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_WARM);
+                    }
+                    with_app(|a| a.warm());
                 }
                 TIMER_DEACT => {
                     unsafe {
