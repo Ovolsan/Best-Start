@@ -35,34 +35,61 @@ impl Rect {
 /// Раскладка списка программ в прямоугольнике.
 pub struct ListGeo {
     pub rect: Rect,
+    /// Сколько столбцов видно сразу.
     pub cols: usize,
     pub col_w: f32,
     pub row_h: f32,
-    /// Строк в столбце (для газетного порядка) или всего строк (для построчного).
+    /// По столбцам: строк в столбце (сколько влезает по высоте). По строкам: всего строк.
     pub rows: usize,
+    /// По столбцам: всего столбцов (видимые и за краем).
+    pub total_cols: usize,
     pub flow: Flow,
+    /// Сдвиг прокрутки: по столбцам — вбок, по строкам — вниз.
     pub scroll: f32,
     pub n: usize,
 }
 
-const GAP: f32 = 8.0;
+pub const GAP: f32 = 8.0;
 
 impl ListGeo {
     pub fn new(rect: Rect, n: usize, col_w: f32, row_h: f32, flow: Flow, scroll: f32) -> ListGeo {
         let cols = (((rect.w() + GAP) / (col_w.max(60.0) + GAP)).floor() as usize).max(1);
         let col_w = (rect.w() - GAP * (cols - 1) as f32) / cols as f32;
-        let rows = n.div_ceil(cols).max(1);
-        let mut g = ListGeo { rect, cols, col_w, row_h: row_h.max(16.0), rows, flow, scroll: 0.0, n };
+        let row_h = row_h.max(16.0);
+        let (rows, total_cols) = match flow {
+            // Столбцы заполняются по видимой высоте: A, B, C, D в первом, дальше E во втором и так далее.
+            Flow::Columns => {
+                let rows = ((rect.h() / row_h).floor() as usize).max(1);
+                (rows, n.div_ceil(rows).max(1))
+            }
+            Flow::Rows => (n.div_ceil(cols).max(1), cols),
+        };
+        let mut g = ListGeo { rect, cols, col_w, row_h, rows, total_cols, flow, scroll: 0.0, n };
         g.scroll = scroll.clamp(0.0, g.max_scroll());
         g
     }
 
-    pub fn content_h(&self) -> f32 {
-        self.rows as f32 * self.row_h
+    /// Прокрутка вбок (по столбцам) или вниз (по строкам).
+    pub fn horizontal(&self) -> bool {
+        self.flow == Flow::Columns
+    }
+
+    /// Длина содержимого вдоль прокрутки.
+    pub fn content(&self) -> f32 {
+        if self.horizontal() { self.total_cols as f32 * (self.col_w + GAP) - GAP } else { self.rows as f32 * self.row_h }
+    }
+
+    pub fn view(&self) -> f32 {
+        if self.horizontal() { self.rect.w() } else { self.rect.h() }
     }
 
     pub fn max_scroll(&self) -> f32 {
-        (self.content_h() - self.rect.h()).max(0.0)
+        (self.content() - self.view()).max(0.0)
+    }
+
+    /// Шаг прокрутки на одно деление колеса: столбец или три строки.
+    pub fn step(&self) -> f32 {
+        if self.horizontal() { self.col_w + GAP } else { self.row_h * 3.0 }
     }
 
     fn cell(&self, i: usize) -> (usize, usize) {
@@ -74,18 +101,28 @@ impl ListGeo {
 
     pub fn entry_rect(&self, i: usize) -> Rect {
         let (c, r) = self.cell(i);
-        Rect::xywh(self.rect.l + c as f32 * (self.col_w + GAP), self.rect.t + r as f32 * self.row_h - self.scroll, self.col_w, self.row_h)
+        let (sx, sy) = if self.horizontal() { (self.scroll, 0.0) } else { (0.0, self.scroll) };
+        Rect::xywh(self.rect.l + c as f32 * (self.col_w + GAP) - sx, self.rect.t + r as f32 * self.row_h - sy, self.col_w, self.row_h)
+    }
+
+    /// Прокрутка, при которой строка `i` видна с начала (для перехода к букве).
+    pub fn scroll_to(&self, i: usize) -> f32 {
+        let (c, r) = self.cell(i);
+        let v = if self.horizontal() { c as f32 * (self.col_w + GAP) } else { r as f32 * self.row_h };
+        v.clamp(0.0, self.max_scroll())
     }
 
     pub fn entry_at(&self, x: f32, y: f32) -> Option<usize> {
         if !self.rect.contains(x, y) {
             return None;
         }
-        let c = ((x - self.rect.l) / (self.col_w + GAP)).floor() as usize;
-        if c >= self.cols || x - self.rect.l - c as f32 * (self.col_w + GAP) > self.col_w {
+        let (sx, sy) = if self.horizontal() { (self.scroll, 0.0) } else { (0.0, self.scroll) };
+        let fx = x - self.rect.l + sx;
+        let c = (fx / (self.col_w + GAP)).floor() as usize;
+        if fx - c as f32 * (self.col_w + GAP) > self.col_w {
             return None;
         }
-        let r = ((y - self.rect.t + self.scroll) / self.row_h).floor() as usize;
+        let r = ((y - self.rect.t + sy) / self.row_h).floor() as usize;
         let i = match self.flow {
             Flow::Columns => {
                 if r >= self.rows {
@@ -93,7 +130,12 @@ impl ListGeo {
                 }
                 c * self.rows + r
             }
-            Flow::Rows => r * self.cols + c,
+            Flow::Rows => {
+                if c >= self.cols {
+                    return None;
+                }
+                r * self.cols + c
+            }
         };
         (i < self.n).then_some(i)
     }
@@ -143,14 +185,18 @@ mod tests {
     use crate::config::Kind;
 
     #[test]
-    fn newspaper_columns() {
-        let g = ListGeo::new(Rect::xywh(0.0, 0.0, 430.0, 100.0), 10, 200.0, 20.0, Flow::Columns, 0.0);
-        assert_eq!(g.cols, 2);
-        assert_eq!(g.rows, 5);
+    fn columns_follow_visible_height() {
+        // Видно 2 столбца по 5 строк: 0..4 в первом, 5..9 во втором, 10..11 — за правым краем.
+        let g = ListGeo::new(Rect::xywh(0.0, 0.0, 430.0, 100.0), 12, 200.0, 20.0, Flow::Columns, 0.0);
+        assert_eq!((g.cols, g.rows, g.total_cols), (2, 5, 3));
         assert_eq!(g.entry_at(5.0, 5.0), Some(0));
         assert_eq!(g.entry_at(5.0, 85.0), Some(4));
         assert_eq!(g.entry_at(300.0, 5.0), Some(5));
-        assert_eq!(g.max_scroll(), 0.0);
+        assert!(g.horizontal());
+        assert!((g.max_scroll() - (3.0 * 219.0 - 8.0 - 430.0)).abs() < 0.01);
+        let g = ListGeo::new(Rect::xywh(0.0, 0.0, 430.0, 100.0), 12, 200.0, 20.0, Flow::Columns, 1000.0);
+        assert_eq!(g.entry_at(425.0, 5.0), Some(10));
+        assert_eq!(g.scroll_to(10), g.max_scroll());
     }
 
     #[test]

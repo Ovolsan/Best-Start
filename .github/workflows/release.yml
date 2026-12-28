@@ -1,4 +1,4 @@
-# Сборка BestStart.exe на Windows и выпуск на GitHub.
+# Сборка Best Start на Windows и выпуск на GitHub: установщик, архив с папкой программы и мод Windhawk.
 # Запускается тегом-датой (например, 20261228) или вручную из вкладки Actions.
 name: Выпуск
 
@@ -17,6 +17,8 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,18 +30,38 @@ jobs:
       - name: Сборка
         run: cargo build --release
 
+      - name: Установщик
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersion=$env:TAG" installer\BestStart.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Архив с папкой программы
+        shell: pwsh
+        run: |
+          $dir = "dist\Best Start"
+          New-Item -ItemType Directory -Force "$dir\windhawk-mod" | Out-Null
+          Copy-Item target\release\BestStart.exe $dir
+          Copy-Item README.md $dir
+          Copy-Item windhawk-mod\best-start-hook.wh.cpp "$dir\windhawk-mod"
+          Compress-Archive -Path $dir -DestinationPath "dist\BestStart-$env:TAG.zip" -Force
+
       - name: Выпуск
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: Best Start ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ env.TAG }}
+          name: Best Start ${{ env.TAG }}
           body: |
             Best Start — лёгкое меню «Пуск» для Windows 11 со свободной раскладкой.
 
-            - `BestStart.exe` — программа, один файл, установка не нужна.
+            - `BestStart-Setup-${{ env.TAG }}.exe` — установщик: ставит программу в одну папку (%LOCALAPPDATA%\Programs\Best Start), ярлык в меню, по желанию — автозапуск. Права администратора не нужны.
+            - `BestStart-${{ env.TAG }}.zip` — без установки: распакуйте, внутри папка «Best Start» с программой; настройки появятся в этой же папке.
             - `best-start-hook.wh.cpp` — мод для Windhawk: клавиша Win и кнопка «Пуск» мышью, пальцем и пером открывают Best Start без мелькания обычного «Пуска».
 
-            Как установить — в README.
+            Как установить мод и что умеет меню — в README.
           files: |
-            target/release/BestStart.exe
+            dist/BestStart-Setup-${{ env.TAG }}.exe
+            dist/BestStart-${{ env.TAG }}.zip
             windhawk-mod/best-start-hook.wh.cpp

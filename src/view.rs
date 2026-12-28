@@ -1,7 +1,8 @@
 //! Геометрия и рисование меню: плитки, подписи, список программ, режим правки, поле ввода.
 
 use crate::app::{App, Drag, ListSrc, Press};
-use crate::config::{Fit, Flow, Item, Kind, LabelPos, Sys, parse_color};
+use crate::config::{Fit, Flow, Item, Kind, LabelPos, Style, Sys, parse_color};
+use crate::field::Field;
 pub use crate::geom::{ListGeo, parts, icon_square};
 use crate::gfx::{Align, Color, Painter, Rect, Text};
 use crate::shell;
@@ -134,7 +135,20 @@ impl App {
         found.into_iter().map(|f| f.2).collect()
     }
 
-    /// Прямоугольник поверх меню: все программы по кнопке или результаты поиска, когда на поле нет списка.
+    /// Строка поиска: поле на раскладке или, если его нет, всплывающая сверху, пока что-то набрано.
+    pub(crate) fn search_rect(&self) -> Option<Rect> {
+        if let Some(it) = self.items().iter().find(|i| matches!(i.kind, Kind::Search)) {
+            return Some(Rect::xywh(it.x, it.y, it.w, it.h));
+        }
+        (!self.search.is_empty() && !self.edit).then(|| Rect { l: 16.0, t: 12.0, r: self.layout.settings.width - 16.0, b: 48.0 })
+    }
+
+    /// Строка поиска не стоит на раскладке — рисуется поверх.
+    pub(crate) fn floating_search(&self) -> bool {
+        !self.edit && !self.search.is_empty() && !self.items().iter().any(|i| matches!(i.kind, Kind::Search))
+    }
+
+    /// Прямоугольник поверх меню: все программы (на всё поле) или результаты поиска, когда на поле нет списка.
     pub(crate) fn overlay_rect(&self) -> Option<Rect> {
         let searching = !self.search.trim().is_empty();
         let has_list = self.items().iter().any(|i| matches!(i.kind, Kind::Apps { .. }));
@@ -142,9 +156,16 @@ impl App {
             return None;
         }
         let (w, h) = (self.layout.settings.width, self.layout.settings.height);
-        let search_bottom = self.items().iter().filter(|i| matches!(i.kind, Kind::Search)).map(|i| i.y + i.h).find(|&b| b < h * 0.4);
-        let top = search_bottom.map(|b| b + 8.0).unwrap_or(56.0);
-        Some(Rect { l: 16.0, t: top, r: w - 16.0, b: h - 16.0 })
+        let full = Rect { l: 12.0, t: 12.0, r: w - 12.0, b: h - 12.0 };
+        if !searching {
+            return Some(full);
+        }
+        // Результаты — под строкой поиска (или над ней, если она внизу).
+        Some(match self.search_rect() {
+            Some(sr) if sr.t > h * 0.5 => Rect { b: sr.t - 8.0, ..full },
+            Some(sr) => Rect { t: sr.b + 8.0, ..full },
+            None => full,
+        })
     }
 
     pub(crate) fn list_geo(&self, src: ListSrc) -> Option<(ListGeo, Vec<Entry>)> {
@@ -152,13 +173,13 @@ impl App {
             ListSrc::Overlay => {
                 let r = self.overlay_rect()?;
                 // У «Всех приложений» сверху строка «назад».
-                let r = if self.overlay_apps && self.search.trim().is_empty() { Rect { t: r.t + 32.0, ..r } } else { r };
-                (r, 210.0, 34.0, Flow::Columns, true)
+                let r = if self.overlay_apps && self.search.trim().is_empty() { Rect { t: r.t + 36.0, ..r } } else { r };
+                (r, 220.0, 36.0, Flow::Columns, true)
             }
             ListSrc::Item(i) => {
                 let it = self.items().get(i)?;
                 let Kind::Apps { col_w, row_h, flow, letters } = it.kind else { return None };
-                (Rect::xywh(it.x, it.y, it.w, it.h), col_w, row_h, flow, letters && flow == Flow::Columns)
+                (Rect::xywh(it.x, it.y, it.w, it.h), col_w, row_h, flow, letters)
             }
         };
         let entries = self.entries(letters);
@@ -174,13 +195,30 @@ impl App {
         entries.iter().enumerate().filter(|(_, e)| !matches!(e, Entry::Header(_))).nth(self.kb).map(|(i, _)| i)
     }
 
+    /// Сетка букв поверх списка: буква, её клетка, номер строки-заголовка.
+    pub(crate) fn alphabet_cells(&self, src: ListSrc) -> Vec<(char, Rect, usize)> {
+        let Some((geo, entries)) = self.list_geo(src) else { return vec![] };
+        let letters: Vec<(char, usize)> = entries.iter().enumerate().filter_map(|(i, e)| if let Entry::Header(c) = e { Some((*c, i)) } else { None }).collect();
+        let r = geo.rect.inset(8.0);
+        let cell = 52.0f32.min(r.w() / 4.0);
+        let cols = ((r.w() / cell).floor() as usize).max(1);
+        let rows = letters.len().div_ceil(cols).max(1);
+        let (gw, gh) = (cols.min(letters.len().max(1)) as f32 * cell, rows as f32 * cell);
+        let (x0, y0) = (r.l + (r.w() - gw).max(0.0) / 2.0, r.t + (r.h() - gh).max(0.0) / 2.0);
+        letters.into_iter().enumerate().map(|(k, (c, i))| (c, Rect::xywh(x0 + (k % cols) as f32 * cell, y0 + (k / cols) as f32 * cell, cell, cell).inset(3.0), i)).collect()
+    }
+
     // --- Рисование -------------------------------------------------------------------------
+
+    fn radius(&self) -> f32 {
+        self.layout.settings.style.radius()
+    }
 
     pub(crate) fn paint(&self, p: &Painter) {
         let th = self.th();
         let s = &self.layout.settings;
         let full = Rect::xywh(0.0, 0.0, s.width, s.height);
-        let acrylic = s.backdrop == crate::config::Backdrop::Acrylic;
+        let acrylic = s.backdrop == crate::config::Backdrop::Acrylic || s.style == Style::Glass;
         p.fill(full, if acrylic { [th.bg[0], th.bg[1], th.bg[2], 0.62] } else { th.bg });
 
         if self.edit {
@@ -195,13 +233,34 @@ impl App {
             self.paint_item(p, &th, i, it);
         }
         if let Some(r) = self.overlay_rect() {
-            p.fill(Rect { l: 0.0, t: r.t - 8.0, r: s.width, b: s.height }, th.bg);
+            // Под списком — сплошной фон, кроме строки поиска.
+            let keep = self.search_rect().filter(|_| !self.search.trim().is_empty());
+            match keep {
+                Some(sr) if sr.t > s.height * 0.5 => p.fill(Rect { b: sr.t - 4.0, ..full }, th.bg),
+                Some(sr) => p.fill(Rect { t: sr.b + 4.0, ..full }, th.bg),
+                None => p.fill(full, th.bg),
+            }
             if self.overlay_apps && self.search.trim().is_empty() {
-                let bar = Rect { t: r.t - 8.0, b: r.t + 28.0, ..r };
-                p.glyph('\u{E72B}', Rect { r: bar.l + 28.0, ..bar }, 14.0, th.text);
-                p.text("Все приложения", Rect { l: bar.l + 32.0, ..bar }, &Text::new(14.0, th.text).bold(true));
+                let bar = Rect { b: r.t + 32.0, ..r };
+                p.fill_round(Rect { r: bar.l + 32.0, ..bar }, self.radius(), th.panel);
+                p.glyph('\u{E72B}', Rect { r: bar.l + 32.0, ..bar }, 14.0, th.text);
+                p.text("Все приложения", Rect { l: bar.l + 42.0, ..bar }, &Text::new(15.0, th.text).bold(true));
             }
             self.paint_list(p, &th, ListSrc::Overlay);
+        }
+        if self.floating_search() {
+            if let Some(sr) = self.search_rect() {
+                self.paint_search(p, &th, sr, "");
+            }
+        }
+        if let Some(src) = self.alphabet {
+            if let Some((geo, _)) = self.list_geo(src) {
+                p.fill(geo.rect, [th.bg[0], th.bg[1], th.bg[2], 0.96]);
+                for (c, cell, _) in self.alphabet_cells(src) {
+                    p.fill_round(cell, self.radius().min(cell.h() / 2.0), th.panel);
+                    p.text(&c.to_string(), cell, &Text::new(18.0, th.accent).center().bold(true));
+                }
+            }
         }
         if self.edit {
             self.paint_edit(p, &th);
@@ -209,7 +268,7 @@ impl App {
         if let Some(Press { drag: Drag::Pin { x, y, app }, .. }) = &self.press {
             if let Some(a) = self.apps.get(*app) {
                 let r = Rect::xywh(x - 24.0, y - 24.0, 48.0, 48.0);
-                p.fill(r, [th.active[0], th.active[1], th.active[2], 0.85]);
+                p.fill_round(r, self.radius(), [th.active[0], th.active[1], th.active[2], 0.85]);
                 if let Some(icon) = &a.icon {
                     let icon = icon.clone();
                     p.image(&format!("app:{}|{}", a.target, icon.w), r.inset(8.0), Fit::Contain, 1.0, move || Some(crate::gfx::Bgra { w: icon.w, h: icon.h, px: icon.px.clone() }));
@@ -226,34 +285,36 @@ impl App {
             let t = Text::new(12.0, th.text).center();
             let w = (p.gfx().text_width(msg, &t) + 24.0).min(s.width - 32.0);
             let r = Rect::xywh((s.width - w) / 2.0, s.height - 44.0, w, 28.0);
-            p.fill(r, th.panel);
-            p.stroke(r, th.line, 1.0);
+            p.fill_round(r, self.radius(), th.panel);
+            p.stroke_round(r, self.radius(), th.line, 1.0);
             p.text(msg, r.inset(6.0), &t);
         }
         if let Some(inp) = &self.input {
             p.fill(full, [0.0, 0.0, 0.0, 0.55]);
+            let rad = self.radius();
             let (r, field, ok, cancel) = self.input_rects();
-            p.fill(r, th.panel);
-            p.stroke(r, th.line, 1.0);
+            p.fill_round(r, rad, th.panel);
+            p.stroke_round(r, rad, th.line, 1.0);
             p.text(&inp.title, Rect { l: r.l + 14.0, r: r.r - 14.0, t: r.t + 10.0, b: r.t + 34.0 }, &Text::new(13.0, th.text).bold(true));
-            p.fill(ok, th.accent);
-            p.text("Готово", ok, &Text::new(12.0, [0.04, 0.07, 0.13, 1.0]).center().bold(true));
-            p.fill(cancel, th.hover);
-            p.text("Отмена", cancel, &Text::new(12.0, th.text).center());
-            p.fill(field, th.field);
-            p.stroke(field, th.accent, 1.0);
-            let t = Text::new(13.0, th.text);
-            let tw = p.gfx().text_width(&inp.text, &t);
-            let inner = field.inset(8.0);
-            // Длинный текст сдвигаем влево, чтобы курсор оставался виден.
-            let shift = (tw - inner.w() + 4.0).max(0.0);
-            p.clip(inner, |p| {
-                p.text(&inp.text, Rect { l: inner.l - shift, r: inner.r + 10_000.0, ..inner }, &t);
-                let cx = inner.l - shift + tw + 1.0;
-                p.line(cx, inner.t + 2.0, cx, inner.b - 2.0, th.accent, 1.0);
-            });
+            paint_field(p, &th, field, &inp.field, "", rad.min(8.0), true);
             p.text(&inp.hint, Rect { l: r.l + 14.0, r: r.r - 14.0, t: r.t + 78.0, b: ok.t - 4.0 }, &Text::new(11.0, th.muted).wrap(true));
+            p.fill_round(ok, rad, th.accent);
+            p.text("Готово", ok, &Text::new(12.0, on_accent(&th)).center().bold(true));
+            p.fill_round(cancel, rad, th.hover);
+            p.text("Отмена", cancel, &Text::new(12.0, th.text).center());
         }
+    }
+
+    /// Строка поиска: поле с текстом и курсором.
+    fn paint_search(&self, p: &Painter, th: &Theme, r: Rect, hint: &str) {
+        let rad = if self.layout.settings.style == Style::Material { r.h() / 2.0 } else { self.radius().min(r.h() / 2.0) };
+        p.fill_round(r, rad, th.field);
+        p.stroke_round(r, rad, if self.search.is_empty() { th.line } else { th.accent }, 1.0);
+        let g = Rect { r: r.l + r.h(), ..r };
+        p.glyph('\u{E721}', g, 14.0, th.muted);
+        let tr = Rect { l: g.r - 6.0, ..r };
+        let hint = if hint.is_empty() { "Начните вводить, чтобы найти программу" } else { hint };
+        paint_field(p, th, tr, &self.search, hint, 0.0, !self.search.is_empty());
     }
 
     /// Окно ввода: рамка, поле, «Готово», «Отмена».
@@ -290,9 +351,29 @@ impl App {
         }
     }
 
+    /// Ручки, за которые тянут край меню: посередине каждой стороны и в углах.
+    pub(crate) fn grips(&self) -> Vec<(u8, Rect)> {
+        let s = &self.layout.settings;
+        let (w, h) = (s.width, s.height);
+        let (len, t) = (56.0, 8.0);
+        vec![
+            (1, Rect::xywh(0.0, (h - len) / 2.0, t, len)),
+            (4, Rect::xywh(w - t, (h - len) / 2.0, t, len)),
+            (2, Rect::xywh((w - len) / 2.0, 0.0, len, t)),
+            (8, Rect::xywh((w - len) / 2.0, h - t, len, t)),
+            (3, Rect::xywh(0.0, 0.0, 16.0, 16.0)),
+            (6, Rect::xywh(w - 16.0, 0.0, 16.0, 16.0)),
+            (9, Rect::xywh(0.0, h - 16.0, 16.0, 16.0)),
+            (12, Rect::xywh(w - 16.0, h - 16.0, 16.0, 16.0)),
+        ]
+    }
+
     fn paint_edit(&self, p: &Painter, th: &Theme) {
         let s = &self.layout.settings;
         p.dashed(Rect::xywh(0.0, 0.0, s.width, s.height), th.accent, 2.0);
+        for (_, g) in self.grips() {
+            p.fill(g.inset(1.0), th.accent);
+        }
         for (i, it) in self.items().iter().enumerate() {
             let r = Rect::xywh(it.x, it.y, it.w, it.h);
             if Some(i) == self.sel {
@@ -308,42 +389,54 @@ impl App {
             }
         }
         let done = self.done_rect();
-        p.fill(done, th.accent);
-        p.text("Готово", done, &Text::new(12.0, [0.04, 0.07, 0.13, 1.0]).center().bold(true));
-        let hint = Rect { l: 12.0, r: done.l - 8.0, ..done };
-        p.text("Тащите ярлыки и края меню · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена", hint, &Text::new(11.0, th.muted).h(Align::End));
+        p.fill_round(done, self.radius(), th.accent);
+        p.text("Готово", done, &Text::new(12.0, on_accent(th)).center().bold(true));
+        let hint = Rect { l: 24.0, r: done.l - 8.0, ..done };
+        p.text("Тащите ярлыки и синие ручки по краям · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена", hint, &Text::new(11.0, th.muted).h(Align::End));
     }
 
     pub(crate) fn done_rect(&self) -> Rect {
         let s = &self.layout.settings;
-        Rect::xywh(s.width - 92.0, s.height - 34.0, 80.0, 24.0)
+        Rect::xywh(s.width - 104.0, s.height - 40.0, 80.0, 24.0)
     }
 
     pub(crate) fn handle_rect(&self, it: &Item) -> Rect {
-        Rect::xywh(it.x + it.w - 10.0, it.y + it.h - 10.0, 10.0, 10.0)
+        Rect::xywh(it.x + it.w - 12.0, it.y + it.h - 12.0, 12.0, 12.0)
+    }
+
+    /// Фон плитки по шаблону (у ярлыков, папок и кнопок).
+    fn tile_bg(&self, th: &Theme) -> Option<Color> {
+        match self.layout.settings.style {
+            Style::Windows11 => None,
+            Style::Tiles | Style::Rounded => Some(th.panel),
+            Style::Material => Some(mix(th.bg, th.accent, 0.14)),
+            Style::Glass => Some([1.0, 1.0, 1.0, 0.07]),
+            Style::Metro => Some(mix(th.accent, [0.0, 0.0, 0.0, 1.0], 0.25)),
+        }
     }
 
     fn paint_item(&self, p: &Painter, th: &Theme, i: usize, it: &Item) {
         let r = Rect::xywh(it.x, it.y, it.w, it.h);
         let ls = self.label_size(it);
+        let rad = self.radius();
+        let style = self.layout.settings.style;
         let hover = !self.edit && self.hover == Some(i);
         let pressed = !self.edit && matches!(&self.press, Some(Press { item: Some(pi), drag: Drag::None, .. }) if *pi == i);
         match &it.kind {
             Kind::Group { .. } => {
                 if !it.color.is_empty() {
-                    p.fill(r, self.color(&it.color, th.panel));
+                    p.fill_round(r, rad, self.color(&it.color, th.panel));
                 }
-                p.stroke(r, th.line, 1.0);
-                let title = self.label_of(it);
+                p.stroke_round(r, rad, th.line, 1.0);
                 if it.label_pos != LabelPos::Hidden {
-                    let t = Text::new(ls, th.muted).bold(true);
-                    p.text(&title, Rect { l: r.l + 10.0 + it.label_dx, r: r.r - 8.0, t: r.t + 4.0 + it.label_dy, b: r.t + 8.0 + ls * 1.4 + it.label_dy }, &t);
+                    let t = Text::new(ls, th.muted).bold(true).full();
+                    p.text(&self.label_of(it), Rect { l: r.l + 10.0 + it.label_dx, r: r.r + 400.0, t: r.t + 4.0 + it.label_dy, b: r.t + 8.0 + ls * 1.4 + it.label_dy }, &t);
                 }
                 return;
             }
             Kind::Apps { .. } => {
                 if !it.color.is_empty() {
-                    p.fill(r, self.color(&it.color, th.panel));
+                    p.fill_round(r, rad, self.color(&it.color, th.panel));
                 }
                 if self.edit {
                     p.fill(r, [th.panel[0], th.panel[1], th.panel[2], 0.6]);
@@ -352,32 +445,19 @@ impl App {
                 return;
             }
             Kind::Search => {
-                p.fill(r, if it.color.is_empty() { th.field } else { self.color(&it.color, th.field) });
-                let focused = !self.search.is_empty();
-                p.stroke(r, if focused { th.accent } else { th.line }, 1.0);
-                let g = Rect { r: r.l + r.h(), ..r };
-                p.glyph('\u{E721}', g, 14.0, th.muted);
-                let tr = Rect { l: g.r, r: r.r - 10.0, ..r };
-                if self.search.is_empty() {
-                    let hint = if it.label.is_empty() { "Начните вводить, чтобы найти программу" } else { it.label.as_str() };
-                    p.text(hint, tr, &Text::new(13.0, th.muted));
-                } else {
-                    let t = Text::new(13.0, th.text);
-                    p.text(&self.search, tr, &t);
-                    let cx = tr.l + p.gfx().text_width(&self.search, &t) + 1.0;
-                    p.line(cx, r.t + 9.0, cx, r.b - 9.0, th.accent, 1.0);
-                }
-                return;
+                return self.paint_search(p, th, r, &it.label);
             }
             _ => {}
         }
-        if !it.color.is_empty() {
-            p.fill(r, self.color(&it.color, th.panel));
+        let tile = matches!(it.kind, Kind::Shortcut { .. } | Kind::Folder { .. } | Kind::System { .. });
+        let bg = if !it.color.is_empty() { Some(self.color(&it.color, th.panel)) } else if tile { self.tile_bg(th) } else { None };
+        if let Some(c) = bg {
+            p.fill_round(r, rad, c);
         }
         if pressed {
-            p.fill(r, th.active);
+            p.fill_round(r, rad, if bg.is_some() { [1.0, 1.0, 1.0, 0.16] } else { th.active });
         } else if hover {
-            p.fill(r, th.hover);
+            p.fill_round(r, rad, if bg.is_some() { [1.0, 1.0, 1.0, 0.08] } else { th.hover });
         }
         let has_label = self.has_label(it);
         let (area, label) = parts(it, ls, has_label);
@@ -385,28 +465,31 @@ impl App {
         if !matches!(it.kind, Kind::Text) {
             self.paint_icon(p, th, it, area, label.is_some() && it.label_pos == LabelPos::Inside);
         }
-        if let Some(lr) = label {
-            let (h, v, wrap) = match it.label_pos {
-                LabelPos::Below => (Align::Center, Align::Start, true),
-                LabelPos::Above => (Align::Center, Align::End, true),
-                LabelPos::Right => (Align::Start, Align::Center, false),
-                LabelPos::Left => (Align::End, Align::Center, false),
-                LabelPos::Inside => (Align::Center, Align::Center, false),
-                LabelPos::Hidden => (Align::Start, Align::Center, false),
+        let Some(lr) = label else { return };
+        let color = if style == Style::Metro && bg.is_some() { [1.0, 1.0, 1.0, 1.0] } else { th.text };
+        let t = Text::new(ls, color).bold(it.label_bold).full();
+        if matches!(it.kind, Kind::Text) {
+            let h = match it.label_pos {
+                LabelPos::Right | LabelPos::Below => Align::Start,
+                LabelPos::Left => Align::End,
+                _ => Align::Center,
             };
-            if matches!(it.kind, Kind::Text) {
-                p.text(&label_text, r.inset(4.0).offset(it.label_dx, it.label_dy), &Text::new(ls, th.text).bold(it.label_bold).wrap(true).v(Align::Start).h(match it.label_pos {
-                    LabelPos::Right | LabelPos::Below => Align::Start,
-                    LabelPos::Left => Align::End,
-                    _ => Align::Center,
-                }));
-            } else {
-                if it.label_pos == LabelPos::Inside {
-                    p.fill(lr, [0.0, 0.0, 0.0, 0.45]);
-                }
-                p.text(&label_text, lr, &Text::new(ls, th.text).bold(it.label_bold).h(h).v(v).wrap(wrap));
-            }
+            let box_r = r.inset(4.0).offset(it.label_dx, it.label_dy);
+            return p.text(&label_text, Rect { b: box_r.b + 1000.0, ..box_r }, &t.wrap(true).v(Align::Start).h(h));
         }
+        // Подпись целиком: без многоточия и без уменьшения — длинная выходит за плитку.
+        let big = 1000.0;
+        let (rect, t) = match it.label_pos {
+            LabelPos::Below => (Rect { b: lr.t + big, ..lr }, t.h(Align::Center).v(Align::Start).wrap(true)),
+            LabelPos::Above => (Rect { t: lr.b - big, ..lr }, t.h(Align::Center).v(Align::End).wrap(true)),
+            LabelPos::Right => (Rect { r: lr.l + big, ..lr }, t.h(Align::Start).v(Align::Center)),
+            LabelPos::Left => (Rect { l: lr.r - big, ..lr }, t.h(Align::End).v(Align::Center)),
+            LabelPos::Inside | LabelPos::Hidden => {
+                p.fill_round(lr, 0.0, [0.0, 0.0, 0.0, 0.45]);
+                (Rect { l: lr.l - big / 2.0, r: lr.r + big / 2.0, ..lr }, t.h(Align::Center).v(Align::Center))
+            }
+        };
+        p.text(&label_text, rect, &t);
     }
 
     fn paint_icon(&self, p: &Painter, th: &Theme, it: &Item, area: Rect, label_inside: bool) {
@@ -478,6 +561,7 @@ impl App {
             _ => None,
         };
         let icon_px = px_bucket(32.0, self.scale);
+        let rad = self.radius().min(8.0);
         p.clip(geo.rect, |p| {
             // Рисуем только видимые строки.
             for (i, e) in entries.iter().enumerate() {
@@ -486,12 +570,12 @@ impl App {
                     continue;
                 }
                 if Some(i) == pressed {
-                    p.fill(r, th.active);
+                    p.fill_round(r, rad, th.active);
                 } else if Some(i) == kb {
-                    p.fill(r, th.active);
-                    p.fill(Rect { r: r.l + 2.0, ..r }, th.accent);
+                    p.fill_round(r, rad, th.active);
+                    p.fill(Rect { r: r.l + 2.0, t: r.t + 6.0, b: r.b - 6.0, ..r }, th.accent);
                 } else if Some(i) == hover {
-                    p.fill(r, th.hover);
+                    p.fill_round(r, rad, th.hover);
                 }
                 let icon = Rect::xywh(r.l + 6.0, r.t + (r.h() - (r.h() - 10.0).min(32.0)) / 2.0, (r.h() - 10.0).min(32.0), (r.h() - 10.0).min(32.0));
                 let text_r = Rect { l: icon.r + 10.0, r: r.r - 6.0, ..r };
@@ -515,13 +599,19 @@ impl App {
                 }
             }
         });
-        // Полоса прокрутки — тонкая, справа.
+        // Полоса прокрутки — тонкая: снизу у столбцов, справа у строк.
         let max = geo.max_scroll();
         if max > 0.0 {
-            let h = geo.rect.h();
-            let bar_h = (h * h / geo.content_h()).max(24.0);
-            let y = geo.rect.t + (h - bar_h) * geo.scroll / max;
-            p.fill(Rect { l: geo.rect.r - 3.0, r: geo.rect.r, t: y, b: y + bar_h }, th.line);
+            let v = geo.view();
+            let len = (v * v / geo.content()).max(24.0);
+            let at = (v - len) * geo.scroll / max;
+            if geo.horizontal() {
+                let x = geo.rect.l + at;
+                p.fill(Rect { l: x, r: x + len, t: geo.rect.b - 3.0, b: geo.rect.b }, th.line);
+            } else {
+                let y = geo.rect.t + at;
+                p.fill(Rect { l: geo.rect.r - 3.0, r: geo.rect.r, t: y, b: y + len }, th.line);
+            }
         }
     }
 }
@@ -538,3 +628,60 @@ pub struct Theme {
     pub field: Color,
 }
 
+
+/// Смесь двух цветов: `k` — доля второго.
+pub fn mix(a: Color, b: Color, k: f32) -> Color {
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k]
+}
+
+/// Цвет текста на кнопке цвета акцента: тёмный на светлом акценте, светлый на тёмном.
+pub fn on_accent(th: &Theme) -> Color {
+    let l = 0.2126 * th.accent[0] + 0.7152 * th.accent[1] + 0.0722 * th.accent[2];
+    if l > 0.5 { [0.04, 0.07, 0.13, 1.0] } else { [1.0, 1.0, 1.0, 1.0] }
+}
+
+pub const FIELD_TEXT: f32 = 13.0;
+const FIELD_PAD: f32 = 8.0;
+
+/// Сдвиг длинного текста влево, чтобы курсор оставался в поле.
+fn field_shift(p_w: impl Fn(&str) -> f32, f: &Field, inner_w: f32) -> f32 {
+    (p_w(f.before_caret()) - inner_w + 4.0).max(0.0)
+}
+
+/// Поле ввода: текст, курсор, выделение всего текста, подсказка в пустом поле.
+pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radius: f32, focused: bool) {
+    if radius > 0.0 {
+        p.fill_round(r, radius, th.field);
+        p.stroke_round(r, radius, if focused { th.accent } else { th.line }, 1.0);
+    }
+    let inner = Rect { l: r.l + FIELD_PAD, r: r.r - FIELD_PAD, ..r };
+    let t = Text::new(FIELD_TEXT, th.text).full();
+    if f.is_empty() {
+        p.text(hint, inner, &Text::new(FIELD_TEXT, th.muted));
+        if focused {
+            p.line(inner.l, r.t + 8.0, inner.l, r.b - 8.0, th.accent, 1.0);
+        }
+        return;
+    }
+    let gfx = p.gfx();
+    let shift = field_shift(|s| gfx.text_width(s, &t), f, inner.w());
+    p.clip(Rect { l: r.l + 2.0, r: r.r - 2.0, ..r }, |p| {
+        if f.all {
+            let w = gfx.text_width(&f.text, &t);
+            p.fill(Rect { l: inner.l - shift, r: inner.l - shift + w, t: r.t + 6.0, b: r.b - 6.0 }, [th.accent[0], th.accent[1], th.accent[2], 0.35]);
+        }
+        p.text(&f.text, Rect { l: inner.l - shift, r: inner.r + 10_000.0, ..inner }, &t);
+        if focused {
+            let cx = inner.l - shift + gfx.text_width(f.before_caret(), &t) + 0.5;
+            p.line(cx, r.t + 8.0, cx, r.b - 8.0, th.accent, 1.0);
+        }
+    });
+}
+
+/// Курсор поля — туда, где щёлкнули (`x` — точка щелчка в тех же координатах, что и `r`).
+pub fn place_caret(gfx: &crate::gfx::Gfx, r: Rect, f: &mut Field, x: f32) {
+    let t = Text::new(FIELD_TEXT, [0.0; 4]).full();
+    let inner_l = r.l + FIELD_PAD;
+    let shift = field_shift(|s| gfx.text_width(s, &t), f, r.w() - 2.0 * FIELD_PAD);
+    f.place(x - inner_l + shift, |s| gfx.text_width(s, &t));
+}

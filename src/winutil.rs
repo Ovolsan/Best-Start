@@ -78,6 +78,36 @@ pub fn taskbar_centered() -> bool {
     reg_dword(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("TaskbarAl")).unwrap_or(1) != 0
 }
 
+/// Меню — над обычными окнами, но под окнами «поверх всех» (экранная клавиатура, плавающие панели):
+/// ставим его сразу за последним видимым окном «поверх всех».
+pub fn raise_keep(hwnd: HWND) {
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let mut after = None;
+        let mut w = GetTopWindow(None).ok();
+        while let Some(cur) = w {
+            let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOPMOST.0 == 0 {
+                break;
+            }
+            if cur != hwnd && IsWindowVisible(cur).as_bool() {
+                after = Some(cur);
+            }
+            w = GetWindow(cur, GW_HWNDNEXT).ok();
+        }
+        if let Some(a) = after {
+            let _ = SetWindowPos(hwnd, Some(a), 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+pub fn drop_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 /// Монитор и его рабочая область (без панели задач).
 pub fn monitor_at(pt: POINT) -> (RECT, RECT) {
     unsafe {
@@ -97,11 +127,11 @@ pub fn cursor() -> POINT {
 }
 
 /// Оформление окна в Windows 11: тёмная рамка, без скруглений, цвет рамки, акриловый фон.
-pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool) {
+pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool, round: bool) {
     unsafe {
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-        let corner = DWMWCP_DONOTROUND;
+        let corner = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
         let c = border.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u32);
         let color: u32 = c[0] | (c[1] << 8) | (c[2] << 16);

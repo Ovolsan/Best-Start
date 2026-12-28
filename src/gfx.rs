@@ -43,11 +43,18 @@ pub struct Text {
     pub h: Align,
     pub v: Align,
     pub wrap: bool,
+    /// Не влезло — многоточие и обрезка по рамке. Без этого текст показывается целиком, даже за рамкой.
+    pub trim: bool,
 }
 
 impl Text {
     pub fn new(size: f32, color: Color) -> Text {
-        Text { size, bold: false, color, h: Align::Start, v: Align::Center, wrap: false }
+        Text { size, bold: false, color, h: Align::Start, v: Align::Center, wrap: false, trim: true }
+    }
+    /// Текст целиком: без многоточия, без уменьшения, слова не рвутся.
+    pub fn full(mut self) -> Text {
+        self.trim = false;
+        self
     }
     pub fn center(mut self) -> Text {
         self.h = Align::Center;
@@ -71,7 +78,7 @@ impl Text {
     }
 }
 
-type FormatKey = (u32, bool, Align, Align, bool, bool);
+type FormatKey = (u32, bool, Align, Align, bool, bool, bool);
 
 /// Фабрики Direct2D и DirectWrite, кэш текстовых форматов.
 pub struct Gfx {
@@ -80,6 +87,9 @@ pub struct Gfx {
     font: RefCell<HSTRING>,
     icon_font: HSTRING,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    /// Форматы для образцов шрифтов в настройках: шрифт → формат.
+    samples: RefCell<HashMap<String, Option<IDWriteTextFormat>>>,
+    families: RefCell<Option<Vec<String>>>,
 }
 
 impl Gfx {
@@ -93,6 +103,8 @@ impl Gfx {
                 font: RefCell::new(HSTRING::from(font)),
                 icon_font,
                 formats: RefCell::default(),
+                samples: RefCell::default(),
+                families: RefCell::default(),
             })
         }
     }
@@ -105,7 +117,7 @@ impl Gfx {
     }
 
     fn format(&self, t: &Text, icon: bool) -> Option<IDWriteTextFormat> {
-        let key = ((t.size * 4.0).round() as u32, t.bold, t.h, t.v, t.wrap, icon);
+        let key = ((t.size * 4.0).round() as u32, t.bold, t.h, t.v, t.wrap, icon, t.trim);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Some(f.clone());
         }
@@ -126,9 +138,16 @@ impl Gfx {
                 Align::Center => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 Align::End => DWRITE_PARAGRAPH_ALIGNMENT_FAR,
             });
-            let _ = f.SetWordWrapping(if t.wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+            let wrapping = match (t.wrap, t.trim) {
+                (false, _) => DWRITE_WORD_WRAPPING_NO_WRAP,
+                (true, true) => DWRITE_WORD_WRAPPING_WRAP,
+                // Длинное слово не рвётся посередине, а выходит за рамку целиком.
+                (true, false) => DWRITE_WORD_WRAPPING_WHOLE_WORD,
+            };
+            let _ = f.SetWordWrapping(wrapping);
             // Не влезло — многоточие в конце.
-            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
+            if !t.trim {
+            } else if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
                 let _ = f.SetTrimming(&trim, &sign);
             }
@@ -136,6 +155,63 @@ impl Gfx {
         };
         self.formats.borrow_mut().insert(key, f.clone());
         Some(f)
+    }
+
+    /// Установленные шрифты (имена семейств, по-русски, если у шрифта есть русское имя).
+    pub fn families(&self) -> Vec<String> {
+        if let Some(f) = self.families.borrow().as_ref() {
+            return f.clone();
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let mut fonts = None;
+            if self.dwrite.GetSystemFontCollection(&mut fonts, false).is_ok() {
+                if let Some(fonts) = fonts {
+                    for i in 0..fonts.GetFontFamilyCount() {
+                        let Ok(fam) = fonts.GetFontFamily(i) else { continue };
+                        let Ok(names) = fam.GetFamilyNames() else { continue };
+                        let mut idx = 0u32;
+                        let mut found = BOOL(0);
+                        let mut pick = 0u32;
+                        for loc in [w!("ru-ru"), w!("en-us")] {
+                            if names.FindLocaleName(loc, &mut idx, &mut found).is_ok() && found.as_bool() {
+                                pick = idx;
+                                break;
+                            }
+                        }
+                        let Ok(len) = names.GetStringLength(pick) else { continue };
+                        let mut buf = vec![0u16; len as usize + 1];
+                        if names.GetString(pick, &mut buf).is_ok() {
+                            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|a| a.to_lowercase());
+        out.dedup();
+        *self.families.borrow_mut() = Some(out.clone());
+        out
+    }
+
+    fn sample_format(&self, family: &str, size: f32) -> Option<IDWriteTextFormat> {
+        let key = format!("{family}|{}", (size * 4.0) as u32);
+        if let Some(f) = self.samples.borrow().get(&key) {
+            return f.clone();
+        }
+        let f = unsafe {
+            self.dwrite
+                .CreateTextFormat(&HSTRING::from(family), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))
+                .ok()
+        };
+        if let Some(f) = &f {
+            unsafe {
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+        self.samples.borrow_mut().insert(key, f.clone());
+        f
     }
 
     /// Ширина надписи в одну строку.
@@ -239,6 +315,29 @@ impl Painter<'_> {
         unsafe { self.t.rt.FillRectangle(&d2d(&r), self.brush(c)) };
     }
 
+    /// Прямоугольник со скруглёнными углами (`radius` 0 — обычный).
+    pub fn fill_round(&self, r: Rect, radius: f32, c: Color) {
+        if radius <= 0.0 {
+            return self.fill(r, c);
+        }
+        if c[3] <= 0.0 {
+            return;
+        }
+        let rad = radius.min(r.w() / 2.0).min(r.h() / 2.0);
+        let rr = D2D1_ROUNDED_RECT { rect: d2d(&r), radiusX: rad, radiusY: rad };
+        unsafe { self.t.rt.FillRoundedRectangle(&rr, self.brush(c)) };
+    }
+
+    pub fn stroke_round(&self, r: Rect, radius: f32, c: Color, w: f32) {
+        if radius <= 0.0 {
+            return self.stroke(r, c, w);
+        }
+        let r = r.inset(w / 2.0);
+        let rad = radius.min(r.w() / 2.0).min(r.h() / 2.0);
+        let rr = D2D1_ROUNDED_RECT { rect: d2d(&r), radiusX: rad, radiusY: rad };
+        unsafe { self.t.rt.DrawRoundedRectangle(&rr, self.brush(c), w, None) };
+    }
+
     /// Рамка внутри прямоугольника, толщиной `w`.
     pub fn stroke(&self, r: Rect, c: Color, w: f32) {
         let r = r.inset(w / 2.0);
@@ -288,19 +387,20 @@ impl Painter<'_> {
         if s.is_empty() || t.size < 1.0 || r.w() < 1.0 || r.h() < 1.0 {
             return;
         }
-        // Длинное слово («OneCommander») не рвём посередине: чуть уменьшаем шрифт, чтобы оно влезло.
-        let mut t = *t;
-        if t.wrap && !icon {
-            let longest = s.split_whitespace().map(|w| self.gfx.text_width(w, &t)).fold(0.0f32, f32::max);
-            if longest > r.w() {
-                t.size = (t.size * r.w() / longest * 0.98).max(t.size * 0.7);
-            }
-        }
-        let t = &t;
         let Some(f) = self.gfx.format(t, icon) else { return };
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
-            self.t.rt.DrawText(&wide, &f, &d2d(&r), self.brush(t.color), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            let opts = if t.trim { D2D1_DRAW_TEXT_OPTIONS_CLIP } else { D2D1_DRAW_TEXT_OPTIONS_NONE };
+            self.t.rt.DrawText(&wide, &f, &d2d(&r), self.brush(t.color), opts, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// Надпись заданным шрифтом (образец в списке шрифтов).
+    pub fn text_in(&self, s: &str, r: Rect, family: &str, size: f32, c: Color) {
+        let Some(f) = self.gfx.sample_format(family, size) else { return };
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.t.rt.DrawText(&wide, &f, &d2d(&r), self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
 

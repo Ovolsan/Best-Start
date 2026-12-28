@@ -57,6 +57,7 @@ windows = { version = "0.62", features = [
 
 [build-dependencies]
 embed-manifest = "1.4"
+winresource = "0.1"
 
 [profile.release]
 lto = true

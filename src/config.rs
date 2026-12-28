@@ -43,9 +43,81 @@ pub enum Backdrop {
     Acrylic,
 }
 
+/// Шаблон оформления плиток.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    /// Как в Windows 11: значок и подпись, без плиток.
+    #[default]
+    Windows11,
+    /// Квадратные плитки.
+    Tiles,
+    /// Плитки со скруглёнными углами.
+    Rounded,
+    /// Material You (MD3): тональные поверхности из цвета акцента, крупные скругления.
+    Material,
+    /// Стекло: размытый фон и полупрозрачные плитки.
+    Glass,
+    /// Плитки цвета акцента, как живые плитки Windows 10.
+    Metro,
+}
+
+impl Style {
+    pub const ALL: [Style; 6] = [Style::Windows11, Style::Tiles, Style::Rounded, Style::Material, Style::Glass, Style::Metro];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Style::Windows11 => "Windows 11",
+            Style::Tiles => "Плитки",
+            Style::Rounded => "Скруглённые плитки",
+            Style::Material => "Material 3",
+            Style::Glass => "Стекло",
+            Style::Metro => "Цветные плитки",
+        }
+    }
+
+    /// Скругление плиток.
+    pub fn radius(self) -> f32 {
+        match self {
+            Style::Windows11 => 6.0,
+            Style::Tiles | Style::Metro => 0.0,
+            Style::Rounded => 10.0,
+            Style::Material => 16.0,
+            Style::Glass => 8.0,
+        }
+    }
+
+    /// Скруглённые углы самого окна меню.
+    pub fn round_window(self) -> bool {
+        matches!(self, Style::Rounded | Style::Material | Style::Glass)
+    }
+
+    /// Цвета шаблона. `None` — оставить свои (тёмные, как в Best Inventory и HTML Note).
+    pub fn theme(self, accent: &str) -> Theme {
+        match self {
+            // Тёмная схема Material 3 (базовая, от фиолетового) с вашим акцентом.
+            Style::Material => Theme {
+                bg: "#141218".into(),
+                panel: "#211f26".into(),
+                line: "#49454f".into(),
+                text: "#e6e0e9".into(),
+                muted: "#cac4d0".into(),
+                accent: accent.into(),
+                hover: "#36343b".into(),
+                active: "#4a4458".into(),
+                field: "#2b2930".into(),
+            },
+            _ => Theme { accent: accent.into(), ..Theme::default() },
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
+    pub style: Style,
+    /// Касание поля ввода пальцем или пером показывает экранную клавиатуру Windows.
+    pub touch_keyboard: bool,
     pub width: f32,
     pub height: f32,
     /// Шаг сетки при перетаскивании; 0 — без сетки, ставится точно куда отпустили.
@@ -77,6 +149,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            style: Style::Windows11,
+            touch_keyboard: true,
             width: 720.0,
             height: 640.0,
             grid: 8.0,
@@ -397,7 +471,7 @@ impl Item {
 
 fn default_page() -> Page {
     use Kind::*;
-    let tile = |kind: Kind, i: usize| Item::new(kind, 16.0 + i as f32 * 88.0, 64.0, 80.0, 80.0);
+    let tile = |kind: Kind, i: usize| Item::new(kind, 16.0 + i as f32 * 88.0, 16.0, 80.0, 80.0);
     let folder = |path: &str| Folder { path: path.into(), open: FolderOpen::Menu };
     let mut user = Item::new(folder("%USERPROFILE%"), 16.0, 584.0, 208.0, 40.0);
     user.label_pos = LabelPos::Right;
@@ -408,14 +482,13 @@ fn default_page() -> Page {
     Page {
         name: "Главная".into(),
         items: vec![
-            Item::new(Search, 16.0, 16.0, 688.0, 36.0),
             tile(System { action: Sys::Explorer }, 0),
             tile(folder("shell:Personal"), 1),
             tile(folder("shell:Downloads"), 2),
             tile(folder("shell:Desktop"), 3),
             tile(System { action: Sys::TaskManager }, 4),
             tile(System { action: Sys::ControlPanel }, 5),
-            Item::new(Apps { col_w: col_w(), row_h: row_h(), flow: Flow::Columns, letters: true }, 16.0, 160.0, 688.0, 408.0),
+            Item::new(Apps { col_w: col_w(), row_h: row_h(), flow: Flow::Columns, letters: true }, 16.0, 112.0, 688.0, 456.0),
             user,
             settings,
             power,
@@ -572,7 +645,7 @@ mod tests {
         let text = toml::to_string_pretty(&l).unwrap();
         let back: Layout = toml::from_str(&text).unwrap();
         assert_eq!(back.pages[0].items.len(), l.pages[0].items.len());
-        assert!(matches!(back.pages[0].items[0].kind, Kind::Search));
+        assert!(back.pages[0].items.iter().all(|i| !matches!(i.kind, Kind::Search)), "поиска по умолчанию нет");
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! Обработчики берут состояние через `with_app`; меню и окна выбора файлов, у которых свой цикл
 //! сообщений, показываются вне этого заимствования (через WM_APP_POPUP).
 
+use crate::field::Field;
 use crate::config::{self, Backdrop, Fit, Flow, FolderOpen, Item, Kind, LabelPos, Layout, Place, State, Sys};
-use crate::gfx::{Gfx, Target};
+use crate::gfx::{Gfx, Rect, Target};
 use crate::hooks;
 use crate::menus::{self, Choice, Entry as M};
 use crate::shell::{self, Pick};
@@ -64,7 +65,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub(crate) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut g) => g.as_mut().map(f),
         Err(_) => None,
@@ -111,9 +112,16 @@ pub struct Press {
     pub screen: POINT,
 }
 
+/// Команды из окна настроек, которым нужно системное окно (выбор файла) или Проводник.
+pub enum PanelCmd {
+    Export,
+    Import,
+    Folder,
+}
+
 pub struct Input {
     pub title: String,
-    pub text: String,
+    pub field: Field,
     pub hint: String,
     pub what: InputFor,
 }
@@ -171,7 +179,9 @@ pub struct App {
     pub(crate) scale: f32,
     size_px: (i32, i32),
     pub(crate) edit: bool,
-    pub(crate) search: String,
+    pub(crate) search: Field,
+    /// Открыта сетка букв поверх списка (по щелчку на букву).
+    pub(crate) alphabet: Option<ListSrc>,
     pub(crate) overlay_apps: bool,
     pub(crate) hover: Option<usize>,
     pub(crate) hover_list: Option<(ListSrc, usize)>,
@@ -183,12 +193,15 @@ pub struct App {
     pub(crate) input: Option<Input>,
     pub(crate) toast: Option<(String, Instant)>,
     popup: Option<Popup>,
-    modal: u32,
+    pub(crate) modal: u32,
+    pub(crate) panel: Option<crate::settings::Panel>,
     hidden_at: Option<Instant>,
     tray: Option<Tray>,
     tray_icon: HICON,
     _allow_event: Option<HANDLE>,
     rects_at: Option<Instant>,
+    /// Последняя точка указателя на экране (у пера и пальца системный курсор может отставать).
+    ptr_screen: POINT,
     /// «Не закрывать после запуска»: до этого времени меню возвращает себе фокус у только что запущенной программы.
     keep_until: Option<Instant>,
     /// Окна, у которых фокус уже забирали (по одному разу на окно).
@@ -221,6 +234,10 @@ pub fn run(dir: PathBuf, edit: bool) -> windows::core::Result<()> {
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let wc2 = WNDCLASSEXW { lpfnWndProc: Some(crate::settings::wnd_proc), lpszClassName: crate::settings::CLASS, ..wc };
+        if RegisterClassExW(&wc2) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
@@ -283,7 +300,8 @@ impl App {
             scale: 1.0,
             size_px: (0, 0),
             edit: false,
-            search: String::new(),
+            search: Field::default(),
+            alphabet: None,
             overlay_apps: false,
             hover: None,
             hover_list: None,
@@ -296,11 +314,13 @@ impl App {
             toast: None,
             popup: None,
             modal: 0,
+            panel: None,
             hidden_at: None,
             tray: None,
             tray_icon,
             _allow_event: allow,
             rects_at: Some(Instant::now()),
+            ptr_screen: POINT::default(),
             keep_until: None,
             reclaimed: Vec::new(),
             ignore_esc_until: None,
@@ -334,7 +354,7 @@ impl App {
             self.tray = None;
         }
         let th = self.th();
-        winutil::style_window(self.hwnd, th.line, s.backdrop == Backdrop::Acrylic);
+        winutil::style_window(self.hwnd, th.line, s.backdrop == Backdrop::Acrylic || s.style == config::Style::Glass, s.style.round_window());
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             if s.opacity < 255 {
@@ -354,7 +374,7 @@ impl App {
         }
     }
 
-    fn toast(&mut self, text: &str) {
+    pub(crate) fn toast(&mut self, text: &str) {
         self.toast = Some((text.to_string(), Instant::now()));
         unsafe { SetTimer(Some(self.hwnd), TIMER_TOAST, 4000, None) };
         self.render();
@@ -489,14 +509,17 @@ impl App {
         }
     }
 
-    fn hide(&mut self) {
+    pub(crate) fn hide(&mut self) {
         if !self.visible {
             return;
         }
         if self.edit {
             self.set_edit(false);
         }
-        self.keep_until = None;
+        if self.keep_until.take().is_some() {
+            winutil::drop_topmost(self.hwnd);
+        }
+        self.close_panel();
         self.visible = false;
         self.input = None;
         self.press = None;
@@ -534,7 +557,7 @@ impl App {
         }
     }
 
-    fn set_edit(&mut self, on: bool) {
+    pub(crate) fn set_edit(&mut self, on: bool) {
         self.cancel_press();
         self.edit = on;
         self.sel = None;
@@ -578,7 +601,7 @@ impl App {
         }
     }
 
-    fn snapshot(&mut self) {
+    pub(crate) fn snapshot(&mut self) {
         self.undo.push(self.layout.clone());
         if self.undo.len() > 60 {
             self.undo.remove(0);
@@ -595,7 +618,7 @@ impl App {
         }
     }
 
-    fn after_layout_change(&mut self) {
+    pub(crate) fn after_layout_change(&mut self) {
         self.save();
         self.apply_settings();
         if let Some(t) = &self.target {
@@ -646,9 +669,13 @@ impl App {
         Some((ListSrc::Item(i), geo, entries))
     }
 
+    /// Край меню под точкой (в режиме правки): ручки или полоса шириной 12 точек вдоль края.
     fn edge_at(&self, x: f32, y: f32) -> u8 {
+        if let Some((e, _)) = self.grips().into_iter().find(|(_, g)| g.inset(-6.0).contains(x, y)) {
+            return e;
+        }
         let s = &self.layout.settings;
-        let d = 7.0;
+        let d = 12.0;
         let mut e = 0u8;
         if x < d {
             e |= 1;
@@ -686,7 +713,9 @@ impl App {
     fn pointer(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) {
         let id = (wp.0 & 0xFFFF) as u32;
         let flags = ((wp.0 >> 16) & 0xFFFF) as u32;
-        let (x, y) = self.to_dip((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let (sx, sy) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        self.ptr_screen = POINT { x: sx, y: sy };
+        let (x, y) = self.to_dip(sx, sy);
         match msg {
             WM_POINTERDOWN => self.down(id, flags, x, y),
             WM_POINTERUPDATE => self.moved(id, flags, x, y),
@@ -699,7 +728,8 @@ impl App {
                 }
             }
             WM_POINTERCAPTURECHANGED => {
-                if self.press.as_ref().is_some_and(|p| p.id == id) {
+                // Пока тянут край, окно само двигается — Windows может сообщить о смене захвата, это не отмена.
+                if self.press.as_ref().is_some_and(|p| p.id == id && !matches!(p.drag, Drag::Edge(..))) {
                     self.press = None;
                     self.render();
                 }
@@ -724,23 +754,42 @@ impl App {
             } else if cancel.contains(x, y) || !frame.contains(x, y) {
                 // Щелчок мимо окна ввода — отмена.
                 self.input = None;
-            } else if field.contains(x, y) && !mouse {
-                winutil::toggle_touch_keyboard();
+            } else if field.contains(x, y) {
+                let gfx = &self.gfx;
+                if let Some(inp) = &mut self.input {
+                    crate::view::place_caret(gfx, field, &mut inp.field, x);
+                }
+                if !mouse && self.layout.settings.touch_keyboard {
+                    winutil::toggle_touch_keyboard();
+                }
+            }
+            self.render();
+            return;
+        }
+        // Сетка букв: выбрать букву — перейти к ней; мимо — закрыть.
+        if let Some(src) = self.alphabet.take() {
+            if let Some((_, _, i)) = self.alphabet_cells(src).into_iter().find(|(_, r, _)| r.contains(x, y)) {
+                if let Some((geo, _)) = self.list_geo(src) {
+                    let v = geo.scroll_to(i);
+                    self.scroll.insert(src, v);
+                }
             }
             self.render();
             return;
         }
         if flags & PF_SECONDBUTTON != 0 && flags & PF_FIRSTBUTTON == 0 {
             // Правая кнопка мыши или кнопка на пере — меню (на отпускании).
-            self.press = Some(Press { id, item: None, list: None, drag: Drag::None, start: (x, y), mouse, moved: false, undo_saved: true, right: true, screen: winutil::cursor() });
+            self.press = Some(Press { id, item: None, list: None, drag: Drag::None, start: (x, y), mouse, moved: false, undo_saved: true, right: true, screen: self.ptr_screen });
             return;
         }
+        // Долгое касание открывает меню; на ручках правки — нет, там пером держат и тянут.
+        let on_grip = self.edit && (self.edge_at(x, y) != 0 || self.item_at(x, y).is_some_and(|i| self.handle_rect(&self.items()[i]).contains(x, y)));
         if mouse {
             unsafe { SetCapture(self.hwnd) };
-        } else {
+        } else if !on_grip {
             unsafe { SetTimer(Some(self.hwnd), TIMER_HOLD, 550, None) };
         }
-        let mut press = Press { id, item: None, list: None, drag: Drag::None, start: (x, y), mouse, moved: false, undo_saved: false, right: false, screen: winutil::cursor() };
+        let mut press = Press { id, item: None, list: None, drag: Drag::None, start: (x, y), mouse, moved: false, undo_saved: false, right: false, screen: self.ptr_screen };
         if self.edit {
             if self.done_rect().contains(x, y) {
                 self.set_edit(false);
@@ -780,11 +829,24 @@ impl App {
         }
         // Обычный режим.
         if let Some(r) = self.overlay_rect() {
-            if self.overlay_apps && self.search.trim().is_empty() && y >= r.t - 8.0 && y < r.t + 28.0 && x < r.l + 200.0 {
+            if self.overlay_apps && self.search.trim().is_empty() && y >= r.t && y < r.t + 32.0 && x < r.l + 200.0 {
                 self.overlay_apps = false;
                 self.render();
                 return;
             }
+        }
+        // Строка поиска: щелчок ставит курсор, касание пером или пальцем — экранная клавиатура (если включена).
+        if let Some(sr) = self.search_rect().filter(|r| r.contains(x, y)) {
+            if !self.search.is_empty() {
+                let tr = Rect { l: sr.l + sr.h() - 6.0, ..sr };
+                let gfx = &self.gfx;
+                crate::view::place_caret(gfx, tr, &mut self.search, x);
+            }
+            if !mouse && self.layout.settings.touch_keyboard {
+                winutil::toggle_touch_keyboard();
+            }
+            self.render();
+            return;
         }
         for (i, d) in self.page_dots().into_iter().enumerate() {
             if d.inset(-4.0).contains(x, y) {
@@ -793,7 +855,8 @@ impl App {
             }
         }
         if let Some((src, geo, entries)) = self.list_at(x, y) {
-            press.list = geo.entry_at(x, y).filter(|&e| !matches!(entries[e], Entry::Header(_))).map(|e| (src, e));
+            let _ = &entries;
+            press.list = geo.entry_at(x, y).map(|e| (src, e));
             press.item = match src {
                 ListSrc::Item(i) => Some(i),
                 ListSrc::Overlay => None,
@@ -812,7 +875,7 @@ impl App {
         let Some(press) = &self.press else {
             // Мышь или перо над меню без нажатия — подсветка.
             if flags & PF_INCONTACT == 0 && !self.edit {
-                let list = self.list_at(x, y).and_then(|(src, geo, e)| geo.entry_at(x, y).filter(|&i| !matches!(e[i], Entry::Header(_))).map(|i| (src, i)));
+                let list = self.list_at(x, y).and_then(|(src, geo, _)| geo.entry_at(x, y).map(|i| (src, i)));
                 let hover = if list.is_some() || self.overlay_rect().is_some() { None } else { self.item_at(x, y) };
                 if hover != self.hover || list != self.hover_list {
                     self.hover = hover;
@@ -858,8 +921,9 @@ impl App {
         if first && !self.edit {
             let p = self.press.as_ref().unwrap();
             if let (Some((src, e)), Drag::None) = (p.list, &p.drag) {
-                let entries = self.list_geo(src).map(|g| g.1).unwrap_or_default();
-                let scroll_axis = !mouse && dy.abs() > dx.abs();
+                let (horizontal, entries) = self.list_geo(src).map(|(g, e)| (g.horizontal(), e)).unwrap_or((false, Vec::new()));
+                let along = if horizontal { dx.abs() > dy.abs() } else { dy.abs() > dx.abs() };
+                let scroll_axis = !mouse && along;
                 let drag = match entries.get(e) {
                     Some(Entry::App(a)) if !scroll_axis => Drag::Pin { x, y, app: *a },
                     _ => Drag::Scroll(src, self.scroll.get(&src).copied().unwrap_or(0.0)),
@@ -918,7 +982,7 @@ impl App {
             }
             Drag::Edge(e, w0, h0) => {
                 let (e, w0, h0) = (*e, *w0, *h0);
-                let (scr, cur, k) = (self.press.as_ref().unwrap().screen, winutil::cursor(), self.scale);
+                let (scr, cur, k) = (self.press.as_ref().unwrap().screen, self.ptr_screen, self.scale);
                 let (dx, dy) = ((cur.x - scr.x) as f32 / k, (cur.y - scr.y) as f32 / k);
                 // Меню у панели задач растёт вверх, по центру — в обе стороны: край идёт за указателем.
                 let centered = self.layout.settings.place != Place::Cursor && winutil::taskbar_centered();
@@ -948,7 +1012,8 @@ impl App {
             }
             Drag::Scroll(src, s0) => {
                 let (src, s0) = (*src, *s0);
-                self.scroll.insert(src, (s0 - dy).max(0.0));
+                let d = if self.list_geo(src).is_some_and(|(g, _)| g.horizontal()) { dx } else { dy };
+                self.scroll.insert(src, (s0 - d).max(0.0));
                 if let Some((geo, _)) = self.list_geo(src) {
                     self.scroll.insert(src, geo.scroll);
                 }
@@ -1008,10 +1073,6 @@ impl App {
                     self.activate_entry(src, e);
                 } else if let Some(i) = press.item {
                     if self.item_at(x, y) == Some(i) {
-                        // Касание поля поиска пером или пальцем — экранная клавиатура.
-                        if !press.mouse && matches!(self.items()[i].kind, Kind::Search) {
-                            winutil::toggle_touch_keyboard();
-                        }
                         self.activate(i);
                     }
                 }
@@ -1037,7 +1098,7 @@ impl App {
     fn wheel(&mut self, delta: i32, sx: i32, sy: i32) {
         let (x, y) = self.to_dip(sx, sy);
         if let Some((src, geo, _)) = self.list_at(x, y) {
-            let step = geo.row_h * 3.0 * (delta as f32 / 120.0);
+            let step = geo.step() * (delta as f32 / 120.0);
             let v = (geo.scroll - step).clamp(0.0, geo.max_scroll());
             self.scroll.insert(src, v);
             self.render();
@@ -1073,7 +1134,10 @@ impl App {
                     self.hide();
                 } else {
                     // Меню остаётся открытым: программа открывается за ним, можно запустить ещё.
-                    self.keep_until = Some(Instant::now() + Duration::from_secs(4));
+                    self.keep_until = Some(Instant::now() + Duration::from_secs(6));
+                    // На время запуска меню — над обычными окнами, но под окнами «поверх всех» (Best keyboard):
+                    // новая программа не перекрывает его даже на миг.
+                    winutil::raise_keep(self.hwnd);
                     self.reclaimed.clear();
                     unsafe { SetTimer(Some(self.hwnd), TIMER_KEEP, 150, None) };
                 }
@@ -1090,6 +1154,7 @@ impl App {
     fn keep_tick(&mut self) {
         if !self.visible || !self.keeping() {
             self.keep_until = None;
+            winutil::drop_topmost(self.hwnd);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_KEEP);
             }
@@ -1098,9 +1163,7 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         if fg != self.hwnd && !fg.is_invalid() && !self.reclaimed.contains(&(fg.0 as isize)) {
             self.reclaimed.push(fg.0 as isize);
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            }
+            winutil::raise_keep(self.hwnd);
             winutil::force_foreground(self.hwnd);
             unsafe {
                 let _ = SetFocus(Some(self.hwnd));
@@ -1167,7 +1230,12 @@ impl App {
                 self.launched(r);
             }
             Some(Entry::Sys(s)) => self.system(*s, None),
-            _ => {}
+            // Буква — сетка всех букв, чтобы сразу перейти к нужной.
+            Some(Entry::Header(_)) => {
+                self.alphabet = Some(src);
+                self.render();
+            }
+            None => {}
         }
     }
 
@@ -1209,21 +1277,11 @@ impl App {
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE => self.input = None,
                 VK_RETURN => self.input_done(),
-                VK_BACK => {
-                    if ctrl {
-                        let t = inp.text.trim_end().to_string();
-                        let cut = t.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                        inp.text.truncate(cut);
-                    } else {
-                        inp.text.pop();
+                k => {
+                    if !edit_key(&mut inp.field, k, ctrl) {
+                        return false;
                     }
                 }
-                VIRTUAL_KEY(0x56) if ctrl => {
-                    if let Some(t) = clipboard_text() {
-                        inp.text.push_str(t.lines().next().unwrap_or(""));
-                    }
-                }
-                _ => return false,
             }
             self.render();
             return true;
@@ -1231,7 +1289,9 @@ impl App {
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE if self.ignore_esc_until.is_some_and(|t| Instant::now() < t) => {}
             VK_ESCAPE => {
-                if !self.search.is_empty() {
+                if self.alphabet.is_some() {
+                    self.alphabet = None;
+                } else if !self.search.is_empty() {
                     self.search.clear();
                     self.kb = 0;
                 } else if self.overlay_apps {
@@ -1250,19 +1310,12 @@ impl App {
                 self.enter(ctrl && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
                 return true;
             }
-            VK_BACK if !self.search.is_empty() => {
-                if ctrl {
-                    let t = self.search.trim_end().to_string();
-                    let cut = t.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                    self.search.truncate(cut);
-                } else {
-                    self.search.pop();
-                }
+            VK_DOWN if !self.search.is_empty() => self.kb += 1,
+            VK_UP if !self.search.is_empty() => self.kb = self.kb.saturating_sub(1),
+            k if !self.search.is_empty() && !self.edit && edit_key(&mut self.search, k, ctrl) => {
                 self.kb = 0;
                 self.scroll.clear();
             }
-            VK_DOWN | VK_RIGHT if !self.search.is_empty() => self.kb += 1,
-            VK_UP | VK_LEFT if !self.search.is_empty() => self.kb = self.kb.saturating_sub(1),
             VK_PRIOR if ctrl || self.layout.pages.len() > 1 => {
                 let p = self.page.saturating_sub(1);
                 self.go_page(p);
@@ -1278,7 +1331,7 @@ impl App {
             VIRTUAL_KEY(0x5A) if ctrl && self.edit => self.undo(),
             VIRTUAL_KEY(0x56) if ctrl && !self.edit => {
                 if let Some(t) = clipboard_text() {
-                    self.search.push_str(t.lines().next().unwrap_or(""));
+                    self.search.insert(t.lines().next().unwrap_or(""));
                     self.kb = 0;
                 }
             }
@@ -1311,8 +1364,10 @@ impl App {
         if c.is_control() {
             return;
         }
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
         if let Some(inp) = &mut self.input {
-            inp.text.push(c);
+            inp.field.insert(s);
             self.render();
             return;
         }
@@ -1322,7 +1377,8 @@ impl App {
         if self.search.is_empty() && c == ' ' {
             return;
         }
-        self.search.push(c);
+        self.search.insert(s);
+        self.alphabet = None;
         self.kb = 0;
         self.scroll.clear();
         self.render();
@@ -1343,7 +1399,7 @@ impl App {
             }
             Some(Entry::Sys(s)) => self.system(s, None),
             _ if self.layout.settings.run_from_search => {
-                let text = self.search.clone();
+                let text = self.search.text.clone();
                 let r = shell::run_text(self.hwnd, &text);
                 self.launched(r);
             }
@@ -1352,14 +1408,17 @@ impl App {
     }
 
     fn ask(&mut self, what: InputFor, title: &str, text: String, hint: &str) {
-        self.input = Some(Input { title: title.into(), text, hint: hint.into(), what });
+        let mut field = Field::new(text);
+        // Старый текст выделен: начните печатать — он заменится; щелчок ставит курсор куда нужно.
+        field.select_all();
+        self.input = Some(Input { title: title.into(), field, hint: hint.into(), what });
         self.render();
     }
 
     fn input_done(&mut self) {
         self.cancel_press();
         let Some(inp) = self.input.take() else { return };
-        let text = inp.text.trim().to_string();
+        let text = inp.field.text.trim().to_string();
         self.snapshot();
         match inp.what {
             InputFor::Rename(i) => {
@@ -1582,7 +1641,6 @@ impl App {
     }
 
     fn empty_menu(&self) -> Vec<M> {
-        let s = &self.layout.settings;
         let special: Vec<M> = shell::SPECIAL.iter().enumerate().map(|(k, (n, _))| M::cmd(C_ADD_SPECIAL + k as u32, *n)).collect();
         let sys: Vec<M> = Sys::ALL.iter().enumerate().map(|(k, s)| M::cmd(C_ADD_SYS + k as u32, s.name())).collect();
         let add = vec![
@@ -1596,14 +1654,6 @@ impl App {
             M::cmd(C_ADD_GROUP, "Группу (рамку)"),
             M::cmd(C_ADD_TEXT, "Надпись"),
         ];
-        let grid: Vec<M> = GRIDS.iter().enumerate().map(|(k, g)| M::check(C_GRID + k as u32, if *g == 0.0 { "Нет — ставить точно".to_string() } else { format!("{g}") }, (s.grid - g).abs() < 0.1)).collect();
-        let place = vec![
-            M::check(C_PLACE, "У кнопки «Пуск»", s.place == Place::Start),
-            M::check(C_PLACE + 1, "По центру экрана", s.place == Place::Center),
-            M::check(C_PLACE + 2, "У указателя", s.place == Place::Cursor),
-            M::Sep,
-            M::sub("Отступ от краёв экрана", MARGINS.iter().enumerate().map(|(k, m)| M::check(C_MARGIN + k as u32, if *m == 0.0 { "Нет".to_string() } else { format!("{m}") }, (s.margin - m).abs() < 0.1)).collect()),
-        ];
         let mut pages: Vec<M> = self.layout.pages.iter().enumerate().take(20).map(|(k, p)| {
             let name = if p.name.is_empty() { format!("Страница {}", k + 1) } else { p.name.clone() };
             M::check(C_PAGE_GO + k as u32, name, k == self.page)
@@ -1612,41 +1662,16 @@ impl App {
         pages.push(M::cmd(C_PAGE_ADD, "Добавить страницу"));
         pages.push(M::cmd(C_PAGE_RENAME, "Переименовать эту…"));
         pages.push(M::off(C_PAGE_DEL, "Удалить эту", self.layout.pages.len() > 1));
-        let opac: Vec<M> = OPACITY.iter().enumerate().map(|(k, o)| M::check(C_OPACITY + k as u32, format!("{}%", (*o as f32 / 2.55).round()), s.opacity == *o)).collect();
-        let look = vec![
-            M::cmd(C_ACCENT, "Цвет акцента…"),
-            M::check(C_BACKDROP, "Размытый фон (акрил)", s.backdrop == Backdrop::Acrylic),
-            M::sub("Непрозрачность", opac),
-            M::cmd(C_FONT, "Шрифт…"),
-            M::cmd(C_LABEL_DEFAULT, "Размер подписей…"),
-        ];
-        let behave = vec![
-            M::check(C_CLOSE_AFTER, "Закрывать меню после запуска программы", s.close_after_launch),
-            M::check(C_TYPE_SEARCH, "Набор текста — поиск", s.type_to_search),
-            M::check(C_RUN_SEARCH, "Enter без результатов — выполнить команду", s.run_from_search),
-            M::check(C_RANK, "Частые программы выше в поиске", s.rank_by_use),
-            M::check(C_HIDDEN, "Скрытые файлы в папках-меню", s.show_hidden),
-            M::Sep,
-            M::check(C_CATCH_WIN, "Свой перехват клавиши Win (без мода)", s.catch_win_key),
-            M::check(C_CATCH_BTN, "Свой перехват кнопки «Пуск» (без мода)", s.catch_start_button),
-            M::cmd(C_MOD_INFO, if hooks::mod_active() { "Мод Windhawk: работает" } else { "Мод Windhawk: не найден" }),
-            M::Sep,
-            M::check(C_TRAY, "Значок в трее", s.tray_icon),
-            M::check(C_AUTOSTART, "Запускать вместе с Windows", winutil::autostart_enabled()),
-        ];
         let mut v = Vec::new();
         v.push(M::sub("Добавить", add));
         v.push(M::Sep);
         v.push(M::check(C_EDIT_TOGGLE, "Изменить раскладку\tCtrl+E", self.edit));
         if self.edit {
             v.push(M::off(C_UNDO, "Отменить\tCtrl+Z", !self.undo.is_empty()));
-            v.push(M::sub("Сетка", grid));
             v.push(M::cmd(C_MENU_SIZE, "Размер меню…"));
         }
-        v.push(M::sub("Положение", place));
         v.push(M::sub("Страницы", pages));
-        v.push(M::sub("Оформление", look));
-        v.push(M::sub("Поведение", behave));
+        v.push(M::cmd(C_SETTINGS, "Настройки…"));
         v.push(M::Sep);
         v.push(M::cmd(C_EXPORT, "Сохранить раскладку в файл…"));
         v.push(M::cmd(C_IMPORT, "Загрузить раскладку из файла…"));
@@ -1661,6 +1686,7 @@ impl App {
         let items = vec![
             M::cmd(C_SHOW, "Открыть меню"),
             M::cmd(C_EDIT_TOGGLE, "Изменить раскладку"),
+            M::cmd(C_SETTINGS, "Настройки…"),
             M::Sep,
             M::check(C_AUTOSTART, "Запускать вместе с Windows", winutil::autostart_enabled()),
             M::cmd(C_FOLDER_CFG, "Открыть папку настроек"),
@@ -1759,6 +1785,12 @@ impl App {
                 return self.set_edit(e);
             }
             C_UNDO => return self.undo(),
+            C_SETTINGS => {
+                if !self.visible {
+                    self.show();
+                }
+                return self.open_panel();
+            }
             C_FOLDER_CFG => {
                 shell::open_in_explorer(&self.dir.display().to_string());
                 return self.hide();
@@ -2066,6 +2098,14 @@ impl App {
         self.after_layout_change();
     }
 
+    pub(crate) fn panel_command(&mut self, c: PanelCmd) {
+        match c {
+            PanelCmd::Export => self.popup(Popup::Export),
+            PanelCmd::Import => self.popup(Popup::Pick { what: PickFor::Import }),
+            PanelCmd::Folder => shell::open_in_explorer(&self.dir.display().to_string()),
+        }
+    }
+
     fn add(&mut self, kind: Kind, x: f32, y: f32, w: f32, h: f32) {
         let s = &self.layout.settings;
         let (w, h) = (w.min(s.width), h.min(s.height));
@@ -2331,7 +2371,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let to = HWND(lp.0 as *mut _);
                 let done = with_app(|a| {
+                    // Фокус ушёл в окно настроек — меню остаётся.
+                    if a.panel.as_ref().is_some_and(|p| p.hwnd == to) {
+                        return;
+                    }
                     // В режиме правки меню не закрывается: можно перетаскивать файлы из Проводника.
                     // Сразу после запуска с «не закрывать» фокус уходит к новой программе — это не повод закрываться.
                     if a.modal == 0 && !a.edit && !a.keeping() {
@@ -2344,11 +2389,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                 }
             }
-            return LRESULT(0);
+            // Дальше — обработка по умолчанию: при активации окно получает фокус клавиатуры.
         }
         WM_APP_DEACTIVATE => {
             let busy = with_app(|a| {
-                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && unsafe { GetForegroundWindow() } != hwnd {
+                let fg = unsafe { GetForegroundWindow() };
+                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && fg != hwnd && a.panel.as_ref().is_none_or(|p| p.hwnd != fg) {
                     a.hide();
                 }
             });
@@ -2365,6 +2411,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             if with_app(|a| a.pointer(msg, wp, lp)).is_some() {
                 return LRESULT(0);
             }
+        }
+        WM_POINTERHWHEEL | WM_MOUSEHWHEEL => {
+            // Наклон колеса или жест вбок: вправо — дальше по списку.
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|a| a.wheel(-delta, x, y));
+            return LRESULT(0);
         }
         WM_POINTERWHEEL | WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2548,6 +2601,7 @@ const C_PIN: u32 = 240;
 const C_PWR: u32 = 250;
 const C_SHOW: u32 = 280;
 const C_MARGIN: u32 = 285;
+const C_SETTINGS: u32 = 290;
 
 const LABEL_SIZES: [f32; 12] = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 32.0];
 const ICON_SCALES: [f32; 8] = [0.4, 0.5, 0.65, 0.8, 1.0, 1.15, 1.3, 1.5];
@@ -2556,3 +2610,23 @@ const ROW_H: [f32; 4] = [28.0, 34.0, 40.0, 48.0];
 const GRIDS: [f32; 4] = [0.0, 4.0, 8.0, 16.0];
 const MARGINS: [f32; 5] = [0.0, 4.0, 8.0, 12.0, 24.0];
 const OPACITY: [u8; 5] = [255, 235, 210, 185, 155];
+
+/// Клавиши правки строки ввода. `true` — клавиша обработана.
+fn edit_key(f: &mut Field, k: VIRTUAL_KEY, ctrl: bool) -> bool {
+    match k {
+        VK_BACK => f.backspace(ctrl),
+        VK_DELETE => f.delete(),
+        VK_LEFT => f.left(),
+        VK_RIGHT => f.right(),
+        VK_HOME => f.home(),
+        VK_END => f.end(),
+        VIRTUAL_KEY(0x41) if ctrl => f.select_all(),
+        VIRTUAL_KEY(0x56) if ctrl => {
+            if let Some(t) = clipboard_text() {
+                f.insert(t.lines().next().unwrap_or(""));
+            }
+        }
+        _ => return false,
+    }
+    true
+}

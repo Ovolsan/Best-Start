@@ -4,11 +4,13 @@
 
 mod app;
 mod config;
+mod field;
 mod geom;
 mod gfx;
 mod hooks;
 mod images;
 mod menus;
+mod settings;
 mod shell;
 mod view;
 mod winutil;
