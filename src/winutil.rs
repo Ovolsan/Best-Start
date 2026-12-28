@@ -1,0 +1,280 @@
+//! Мелочи Windows: окна и процессы, передний план, панель задач, оформление окна, автозапуск, значок в трее.
+
+use crate::gfx::Bgra;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+pub fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+pub fn exe_of_pid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+/// Вывести окно на передний план, даже если Windows не хочет отдавать фокус фоновой программе.
+pub fn force_foreground(hwnd: HWND) {
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        // Своё нажатие (пустое отпускание Alt) делает нас «последним источником ввода» — это Windows разрешает.
+        let alt = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } },
+        };
+        SendInput(&[alt], size_of::<INPUT>() as i32);
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        use windows::Win32::System::Threading::AttachThreadInput;
+        let (me, other) = (windows::Win32::System::Threading::GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+        if other != 0 && other != me {
+            let _ = AttachThreadInput(me, other, true);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(me, other, false);
+        }
+    }
+}
+
+fn reg_dword(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut v = 0u32;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(root, key, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size)).ok().ok()?;
+    }
+    Some(v)
+}
+
+/// Значки на панели задач по центру (как по умолчанию в Windows 11) или слева.
+pub fn taskbar_centered() -> bool {
+    reg_dword(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("TaskbarAl")).unwrap_or(1) != 0
+}
+
+/// Монитор и его рабочая область (без панели задач).
+pub fn monitor_at(pt: POINT) -> (RECT, RECT) {
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        (mi.rcMonitor, mi.rcWork)
+    }
+}
+
+pub fn cursor() -> POINT {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+/// Оформление окна в Windows 11: тёмная рамка, без скруглений, цвет рамки, акриловый фон.
+pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool) {
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+        let c = border.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u32);
+        let color: u32 = c[0] | (c[1] << 8) | (c[2] << 16);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const _ as *const _, 4);
+        let backdrop = if acrylic { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
+        let m = if acrylic { -1 } else { 0 };
+        let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_NAME: PCWSTR = w!("Best Start");
+
+/// Запуск вместе с Windows (раздел Run пользователя: права администратора не нужны).
+pub fn autostart_enabled() -> bool {
+    let mut size = 0u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    unsafe {
+        let mut key = HKEY::default();
+        RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).ok().map_err(|e| e.message())?;
+        let res = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value = format!("\"{}\"", exe.display());
+            let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2);
+            RegSetValueExW(key, RUN_NAME, None, REG_SZ, Some(bytes)).ok().map_err(|e| e.message())
+        } else {
+            match RegDeleteValueW(key, RUN_NAME).ok() {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+                Err(e) => Err(e.message()),
+            }
+        };
+        let _ = RegCloseKey(key);
+        res
+    }
+}
+
+/// Значок из картинки (для трея).
+pub fn bgra_to_hicon(img: &Bgra) -> Option<HICON> {
+    let color = crate::menus::to_hbitmap(img)?;
+    unsafe {
+        let mask_bits = vec![0u8; (((img.w + 15) / 16) * 2 * img.h) as usize];
+        let mask = CreateBitmap(img.w as i32, img.h as i32, 1, 1, Some(mask_bits.as_ptr().cast()));
+        let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(color.into());
+        icon
+    }
+}
+
+/// Значок программы: четыре квадрата сеткой, как «Пуск», в цвете акцента.
+pub fn app_icon(px: u32, accent: [f32; 4]) -> Bgra {
+    let mut out = vec![0u8; (px * px * 4) as usize];
+    let c = [accent[2], accent[1], accent[0]].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+    let gap = (px as f32 * 0.1).max(1.0);
+    let cell = (px as f32 - gap) / 2.0;
+    for y in 0..px {
+        for x in 0..px {
+            let in_cell = |v: u32| {
+                let f = v as f32;
+                f < cell || f >= cell + gap
+            };
+            if in_cell(x) && in_cell(y) {
+                let i = ((y * px + x) * 4) as usize;
+                // Левая верхняя клетка светлее — как в значке «Пуска».
+                let light = (x as f32) < cell && (y as f32) < cell;
+                let k = if light { 1.0 } else { 0.82 };
+                out[i] = (c[0] as f32 * k) as u8;
+                out[i + 1] = (c[1] as f32 * k) as u8;
+                out[i + 2] = (c[2] as f32 * k) as u8;
+                out[i + 3] = 255;
+            }
+        }
+    }
+    Bgra { w: px, h: px, px: out }
+}
+
+/// Экранная клавиатура Windows (для ввода пером и пальцем).
+#[allow(non_snake_case)]
+mod tip {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+    #[windows::core::interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
+    unsafe trait ITipInvocation: windows::core::IUnknown {
+        fn Toggle(&self, hwnd: HWND) -> windows::core::HRESULT;
+    }
+
+    pub fn toggle_touch_keyboard() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+        const CLSID_UIHOSTNOLAUNCH: windows::core::GUID = windows::core::GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
+        unsafe {
+            if let Ok(tip) = CoCreateInstance::<_, ITipInvocation>(&CLSID_UIHOSTNOLAUNCH, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) {
+                let _ = tip.Toggle(GetDesktopWindow());
+                return;
+            }
+        }
+        // Служба клавиатуры ещё не запущена — запускаем её, она сама покажет клавиатуру.
+        let files = std::env::var("CommonProgramFiles").unwrap_or_else(|_| r"C:\Program Files\Common Files".into());
+        let _ = std::process::Command::new(format!(r"{files}\microsoft shared\ink\TabTip.exe")).spawn();
+    }
+}
+pub use tip::toggle_touch_keyboard;
+
+pub struct Tray {
+    hwnd: HWND,
+    icon: HICON,
+    callback: u32,
+    added: bool,
+}
+
+impl Tray {
+    pub fn new(hwnd: HWND, callback: u32, icon: HICON) -> Tray {
+        let mut t = Tray { hwnd, icon, callback, added: false };
+        t.add();
+        t
+    }
+
+    fn data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
+    }
+
+    pub fn add(&mut self) {
+        let mut d = self.data();
+        d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        d.uCallbackMessage = self.callback;
+        d.hIcon = self.icon;
+        copy(&mut d.szTip, "Best Start");
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool();
+    }
+
+    pub fn notify(&self, title: &str, text: &str) {
+        if !self.added {
+            unsafe {
+                MessageBoxW(Some(self.hwnd), &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONWARNING);
+            }
+            return;
+        }
+        let mut d = self.data();
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_WARNING;
+        copy(&mut d.szInfoTitle, title);
+        copy(&mut d.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
+
+    pub fn remove(&mut self) {
+        if self.added {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
+            }
+            self.added = false;
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn copy(dst: &mut [u16], s: &str) {
+    let units: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    dst[..units.len()].copy_from_slice(&units);
+    dst[units.len()] = 0;
+}

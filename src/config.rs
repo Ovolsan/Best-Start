@@ -1,0 +1,604 @@
+//! Раскладка меню и настройки: файл `config\layout.toml` рядом с программой.
+//!
+//! Все размеры — в точках при 100 % масштаба (DIP), на экране они умножаются на масштаб монитора.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Layout {
+    /// Версия файла: по ней старые раскладки обновляются при загрузке (нет в файле — 0).
+    #[serde(default)]
+    pub version: u32,
+    pub settings: Settings,
+    pub theme: Theme,
+    pub pages: Vec<Page>,
+}
+
+pub const VERSION: u32 = 1;
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout { version: VERSION, settings: Settings::default(), theme: Theme::default(), pages: vec![default_page()] }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// У кнопки «Пуск»: над панелью задач, слева или по центру — как кнопки на панели.
+    #[default]
+    Start,
+    Center,
+    Cursor,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Backdrop {
+    #[default]
+    Solid,
+    /// Размытый полупрозрачный фон Windows 11.
+    Acrylic,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub width: f32,
+    pub height: f32,
+    /// Шаг сетки при перетаскивании; 0 — без сетки, ставится точно куда отпустили.
+    pub grid: f32,
+    pub place: Place,
+    /// Отступ от панели задач.
+    pub margin: f32,
+    pub font: String,
+    pub label_size: f32,
+    pub backdrop: Backdrop,
+    /// Прозрачность всего окна, 30–255.
+    pub opacity: u8,
+    pub close_after_launch: bool,
+    /// Набор текста сразу ищет программы.
+    pub type_to_search: bool,
+    /// Enter, когда ничего не нашлось, выполняет набранное как в окне «Выполнить».
+    pub run_from_search: bool,
+    /// Свой перехват клавиши Win (нужен, если не стоит мод Windhawk).
+    pub catch_win_key: bool,
+    /// Свой перехват кнопки «Пуск» и запасной: обычный Пуск, открытый пером или пальцем, заменяется этим.
+    pub catch_start_button: bool,
+    pub tray_icon: bool,
+    /// В папках-меню показывать скрытые файлы.
+    pub show_hidden: bool,
+    /// Чаще запускаемые программы выше в результатах поиска.
+    pub rank_by_use: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            width: 720.0,
+            height: 640.0,
+            grid: 8.0,
+            place: Place::Start,
+            margin: 0.0,
+            font: "Segoe UI".into(),
+            label_size: 12.0,
+            backdrop: Backdrop::Solid,
+            opacity: 255,
+            close_after_launch: true,
+            type_to_search: true,
+            run_from_search: true,
+            catch_win_key: true,
+            catch_start_button: true,
+            tray_icon: true,
+            show_hidden: false,
+            rank_by_use: true,
+        }
+    }
+}
+
+/// Цвета — в стиле Best Inventory и HTML Note: тёмные панели, один синий акцент, тонкие линии.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Theme {
+    pub bg: String,
+    pub panel: String,
+    pub line: String,
+    pub text: String,
+    pub muted: String,
+    pub accent: String,
+    pub hover: String,
+    pub active: String,
+    pub field: String,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Theme {
+            bg: "#111214".into(),
+            panel: "#18191c".into(),
+            line: "#2c2e33".into(),
+            text: "#e6e6e9".into(),
+            muted: "#9a9ba3".into(),
+            accent: "#5aa9ff".into(),
+            hover: "#2a2c31".into(),
+            active: "#2b3b52".into(),
+            field: "#16171a".into(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Page {
+    pub name: String,
+    pub items: Vec<Item>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelPos {
+    #[default]
+    Below,
+    Above,
+    Left,
+    Right,
+    /// Поверх картинки, внизу плитки.
+    Inside,
+    Hidden,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// Вписать целиком.
+    #[default]
+    Contain,
+    /// Заполнить плитку, лишнее обрезать.
+    Cover,
+    Stretch,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Flow {
+    /// Как в газете: сверху вниз по столбцам, прокрутка общая.
+    #[default]
+    Columns,
+    /// Слева направо по строкам.
+    Rows,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderOpen {
+    #[default]
+    Menu,
+    Explorer,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Sys {
+    AllApps,
+    Settings,
+    /// Меню: сон, гибернация, выключение, перезагрузка, выход, блокировка.
+    Power,
+    Shutdown,
+    Restart,
+    Sleep,
+    Hibernate,
+    Lock,
+    SignOut,
+    Explorer,
+    TaskManager,
+    Run,
+    ControlPanel,
+    /// Обычное меню «Пуск» Windows.
+    WindowsStart,
+}
+
+impl Sys {
+    pub const ALL: [Sys; 14] = [
+        Sys::AllApps,
+        Sys::Settings,
+        Sys::Power,
+        Sys::Shutdown,
+        Sys::Restart,
+        Sys::Sleep,
+        Sys::Hibernate,
+        Sys::Lock,
+        Sys::SignOut,
+        Sys::Explorer,
+        Sys::TaskManager,
+        Sys::Run,
+        Sys::ControlPanel,
+        Sys::WindowsStart,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Sys::AllApps => "Все приложения",
+            Sys::Settings => "Параметры",
+            Sys::Power => "Питание",
+            Sys::Shutdown => "Завершение работы",
+            Sys::Restart => "Перезагрузка",
+            Sys::Sleep => "Спящий режим",
+            Sys::Hibernate => "Гибернация",
+            Sys::Lock => "Заблокировать",
+            Sys::SignOut => "Выйти",
+            Sys::Explorer => "Проводник",
+            Sys::TaskManager => "Диспетчер задач",
+            Sys::Run => "Выполнить",
+            Sys::ControlPanel => "Панель управления",
+            Sys::WindowsStart => "Пуск Windows",
+        }
+    }
+
+    /// Значок из шрифта Segoe Fluent Icons / Segoe MDL2 Assets.
+    pub fn glyph(self) -> char {
+        match self {
+            Sys::AllApps => '\u{E71D}',
+            Sys::Settings => '\u{E713}',
+            Sys::Power | Sys::Shutdown => '\u{E7E8}',
+            Sys::Restart => '\u{E777}',
+            Sys::Sleep => '\u{E708}',
+            Sys::Hibernate => '\u{E823}',
+            Sys::Lock => '\u{E72E}',
+            Sys::SignOut => '\u{F3B1}',
+            Sys::Explorer => '\u{EC50}',
+            Sys::TaskManager => '\u{E9D9}',
+            Sys::Run => '\u{E756}',
+            Sys::ControlPanel => '\u{E8F1}',
+            Sys::WindowsStart => '\u{E782}',
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Kind {
+    /// Программа, файл, ссылка или любой объект оболочки (`shell:AppsFolder\…`, `::{CLSID}`).
+    Shortcut {
+        target: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        args: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        workdir: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        admin: bool,
+    },
+    /// Любая папка — обычная, сетевая, облачная или виртуальная — открывается как меню.
+    Folder {
+        path: String,
+        #[serde(default)]
+        open: FolderOpen,
+    },
+    System { action: Sys },
+    /// Список всех программ в несколько столбцов.
+    Apps {
+        #[serde(default = "col_w")]
+        col_w: f32,
+        #[serde(default = "row_h")]
+        row_h: f32,
+        #[serde(default)]
+        flow: Flow,
+        #[serde(default = "yes")]
+        letters: bool,
+    },
+    Search,
+    /// Необязательная рамка для порядка: ярлыки к ней не привязаны.
+    Group {
+        #[serde(default = "yes")]
+        move_contents: bool,
+    },
+    /// Просто надпись.
+    Text,
+}
+
+fn col_w() -> f32 {
+    210.0
+}
+fn row_h() -> f32 {
+    34.0
+}
+fn yes() -> bool {
+    true
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+impl Default for Kind {
+    fn default() -> Self {
+        Kind::Text
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Item {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub kind: Kind,
+    /// Своя подпись; пусто — имя объекта.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub label_pos: LabelPos,
+    /// 0 — размер из настроек.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub label_size: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub label_dx: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub label_dy: f32,
+    #[serde(skip_serializing_if = "is_false")]
+    pub label_bold: bool,
+    /// Своя картинка: файл любого распространённого формата, SVG или значок `файл.dll,номер`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    pub fit: Fit,
+    /// Множитель размера значка.
+    #[serde(skip_serializing_if = "is_one")]
+    pub icon_scale: f32,
+    /// Фон плитки, `#rrggbb` или `#rrggbbaa`; пусто — без фона.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub color: String,
+}
+
+impl Default for Item {
+    fn default() -> Self {
+        Item {
+            x: 0.0,
+            y: 0.0,
+            w: 80.0,
+            h: 80.0,
+            kind: Kind::Text,
+            label: String::new(),
+            label_pos: LabelPos::Below,
+            label_size: 0.0,
+            label_dx: 0.0,
+            label_dy: 0.0,
+            label_bold: false,
+            image: String::new(),
+            fit: Fit::Contain,
+            icon_scale: 1.0,
+            color: String::new(),
+        }
+    }
+}
+
+impl Item {
+    pub fn new(kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Item {
+        Item { x, y, w, h, kind, ..Default::default() }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    pub fn inside(&self, outer: &Item) -> bool {
+        self.x >= outer.x - 0.5 && self.y >= outer.y - 0.5 && self.x + self.w <= outer.x + outer.w + 0.5 && self.y + self.h <= outer.y + outer.h + 0.5
+    }
+
+    pub fn is_group(&self) -> bool {
+        matches!(self.kind, Kind::Group { .. })
+    }
+}
+
+fn default_page() -> Page {
+    use Kind::*;
+    let tile = |kind: Kind, i: usize| Item::new(kind, 16.0 + i as f32 * 88.0, 64.0, 80.0, 80.0);
+    let folder = |path: &str| Folder { path: path.into(), open: FolderOpen::Menu };
+    let mut user = Item::new(folder("%USERPROFILE%"), 16.0, 584.0, 208.0, 40.0);
+    user.label_pos = LabelPos::Right;
+    let mut power = Item::new(System { action: Sys::Power }, 664.0, 584.0, 40.0, 40.0);
+    power.label_pos = LabelPos::Hidden;
+    let mut settings = Item::new(System { action: Sys::Settings }, 616.0, 584.0, 40.0, 40.0);
+    settings.label_pos = LabelPos::Hidden;
+    Page {
+        name: "Главная".into(),
+        items: vec![
+            Item::new(Search, 16.0, 16.0, 688.0, 36.0),
+            tile(System { action: Sys::Explorer }, 0),
+            tile(folder("shell:Personal"), 1),
+            tile(folder("shell:Downloads"), 2),
+            tile(folder("shell:Desktop"), 3),
+            tile(System { action: Sys::TaskManager }, 4),
+            tile(System { action: Sys::ControlPanel }, 5),
+            Item::new(Apps { col_w: col_w(), row_h: row_h(), flow: Flow::Columns, letters: true }, 16.0, 160.0, 688.0, 408.0),
+            user,
+            settings,
+            power,
+        ],
+    }
+}
+
+/// Счётчики запусков и прочее, что меняется само (отдельно от раскладки).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct State {
+    pub launches: std::collections::BTreeMap<String, u32>,
+    pub page: usize,
+}
+
+pub fn layout_path(dir: &Path) -> PathBuf {
+    dir.join("layout.toml")
+}
+
+pub fn state_path(dir: &Path) -> PathBuf {
+    dir.join("state.toml")
+}
+
+/// Раскладка из файла. Нет файла — раскладка по умолчанию; файл испорчен — она же и текст ошибки.
+pub fn load(dir: &Path) -> (Layout, Option<String>) {
+    let path = layout_path(dir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match toml::from_str::<Layout>(&text) {
+            Ok(mut l) => {
+                if l.pages.is_empty() {
+                    l.pages.push(Page { name: "Главная".into(), items: vec![] });
+                }
+                // Первая сборка ставила отступ 12 от краёв экрана; теперь меню прилегает к панели задач.
+                if l.version < 1 {
+                    l.settings.margin = 0.0;
+                }
+                l.version = VERSION;
+                sanitize(&mut l);
+                (l, None)
+            }
+            Err(e) => {
+                // Испорченный файл не затираем: сохраняем копию рядом.
+                let _ = std::fs::copy(&path, dir.join("layout.broken.toml"));
+                (Layout::default(), Some(format!("{}: {e}", path.display())))
+            }
+        },
+        Err(_) => (Layout::default(), None),
+    }
+}
+
+/// Числа из файла, исправленного руками, — в разумных пределах.
+pub fn sanitize(l: &mut Layout) {
+    let fix = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+    let s = &mut l.settings;
+    s.width = fix(s.width, 240.0, 4000.0, 720.0);
+    s.height = fix(s.height, 200.0, 4000.0, 640.0);
+    s.grid = fix(s.grid, 0.0, 128.0, 8.0);
+    s.margin = fix(s.margin, 0.0, 400.0, 0.0);
+    s.label_size = fix(s.label_size, 6.0, 72.0, 12.0);
+    s.opacity = s.opacity.max(30);
+    for p in &mut l.pages {
+        for it in &mut p.items {
+            it.w = fix(it.w, 8.0, 4000.0, 80.0);
+            it.h = fix(it.h, 8.0, 4000.0, 80.0);
+            it.x = fix(it.x, -4000.0, 4000.0, 0.0);
+            it.y = fix(it.y, -4000.0, 4000.0, 0.0);
+            it.label_size = fix(it.label_size, 0.0, 200.0, 0.0);
+            it.icon_scale = fix(it.icon_scale, 0.05, 5.0, 1.0);
+            if let Kind::Apps { col_w, row_h, .. } = &mut it.kind {
+                *col_w = fix(*col_w, 60.0, 2000.0, 210.0);
+                *row_h = fix(*row_h, 16.0, 400.0, 34.0);
+            }
+        }
+    }
+}
+
+pub fn save(dir: &Path, layout: &Layout) -> Result<(), String> {
+    let text = toml::to_string_pretty(layout).map_err(|e| e.to_string())?;
+    write_atomic(&layout_path(dir), &text)
+}
+
+pub fn load_state(dir: &Path) -> State {
+    std::fs::read_to_string(state_path(dir)).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_state(dir: &Path, state: &State) {
+    if let Ok(text) = toml::to_string(state) {
+        let _ = write_atomic(&state_path(dir), &text);
+    }
+}
+
+/// Запись через временный файл: при сбое старая раскладка остаётся целой.
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Цвет `#rgb`, `#rrggbb` или `#rrggbbaa` → RGBA 0..1.
+pub fn parse_color(s: &str) -> Option<[f32; 4]> {
+    let h = s.trim().trim_start_matches('#');
+    let v = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok().map(|b| b as f32 / 255.0);
+    match h.len() {
+        3 => {
+            let d = |i: usize| u8::from_str_radix(h.get(i..i + 1)?, 16).ok().map(|b| (b * 17) as f32 / 255.0);
+            Some([d(0)?, d(1)?, d(2)?, 1.0])
+        }
+        6 => Some([v(0)?, v(2)?, v(4)?, 1.0]),
+        8 => Some([v(0)?, v(2)?, v(4)?, v(6)?]),
+        _ => None,
+    }
+}
+
+/// Раскрывает `%ПЕРЕМЕННЫЕ%` окружения в пути.
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_layout_roundtrips() {
+        let l = Layout::default();
+        let text = toml::to_string_pretty(&l).unwrap();
+        let back: Layout = toml::from_str(&text).unwrap();
+        assert_eq!(back.pages[0].items.len(), l.pages[0].items.len());
+        assert!(matches!(back.pages[0].items[0].kind, Kind::Search));
+    }
+
+    #[test]
+    fn old_layout_loses_margin() {
+        let dir = std::env::temp_dir().join(format!("bs-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(layout_path(&dir), "[settings]\nmargin = 12.0\n").unwrap();
+        let (l, err) = load(&dir);
+        assert!(err.is_none());
+        assert_eq!((l.settings.margin, l.version), (0.0, VERSION));
+        // Новый файл с версией свой отступ сохраняет.
+        std::fs::write(layout_path(&dir), "version = 1\n[settings]\nmargin = 8.0\n").unwrap();
+        assert_eq!(load(&dir).0.settings.margin, 8.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#fff"), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(parse_color("#00000080").map(|c| (c[3] * 255.0).round()), Some(128.0));
+        assert_eq!(parse_color("nope"), None);
+    }
+
+    #[test]
+    fn env() {
+        unsafe { std::env::set_var("BS_TEST", "X") };
+        assert_eq!(expand_env("a%BS_TEST%b%NOPE_ZZ%"), "aXb%NOPE_ZZ%");
+    }
+}
