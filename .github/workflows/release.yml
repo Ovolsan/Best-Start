@@ -1,0 +1,45 @@
+# Сборка BestStart.exe на Windows и выпуск на GitHub.
+# Запускается тегом-датой (например, 20261228) или вручную из вкладки Actions.
+name: Выпуск
+
+on:
+  push:
+    tags: ["2*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег выпуска (дата, например 20261228)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Проверки
+        run: cargo test --release
+
+      - name: Сборка
+        run: cargo build --release
+
+      - name: Выпуск
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Best Start ${{ inputs.tag || github.ref_name }}
+          body: |
+            Best Start — лёгкое меню «Пуск» для Windows 11 со свободной раскладкой.
+
+            - `BestStart.exe` — программа, один файл, установка не нужна.
+            - `best-start-hook.wh.cpp` — мод для Windhawk: клавиша Win и кнопка «Пуск» мышью, пальцем и пером открывают Best Start без мелькания обычного «Пуска».
+
+            Как установить — в README.
+          files: |
+            target/release/BestStart.exe
+            windhawk-mod/best-start-hook.wh.cpp
