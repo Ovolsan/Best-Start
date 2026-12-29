@@ -151,8 +151,8 @@ pub fn parts(it: &Item, label_size: f32, has_label: bool) -> (Rect, Option<Rect>
         LabelPos::Hidden => (r.inset(pad), None),
         LabelPos::Inside => (r, Some(Rect { t: r.b - line - pad * 2.0, ..r })),
         LabelPos::Below | LabelPos::Above => {
-            let lines = if r.h() - 2.0 * line - pad * 3.0 >= r.h() * 0.42 && r.w() < 140.0 { 2.0 } else { 1.0 };
-            let lh = line * lines;
+            // Подпись — одна строка: всё остальное место над ней (или под ней) — значку.
+            let lh = line;
             if pos == LabelPos::Below {
                 (Rect { b: r.b - lh - pad, ..r.inset(pad) }, Some(Rect { l: r.l + 2.0, r: r.r - 2.0, t: r.b - lh - pad, b: r.b - pad / 2.0 }))
             } else {
@@ -171,9 +171,12 @@ pub fn parts(it: &Item, label_size: f32, has_label: bool) -> (Rect, Option<Rect>
     (icon, label.map(|l| l.offset(it.label_dx, it.label_dy)))
 }
 
+/// Какую часть свободного места занимает значок.
+pub const ICON_FILL: f32 = 0.94;
+
 /// Квадрат значка внутри области значка.
 pub fn icon_square(area: Rect, scale: f32) -> Rect {
-    let side = (area.w().min(area.h()) * 0.78 * scale).max(4.0);
+    let side = (area.w().min(area.h()) * ICON_FILL * scale).max(4.0);
     let (cx, cy) = ((area.l + area.r) / 2.0, (area.t + area.b) / 2.0);
     Rect::xywh(cx - side / 2.0, cy - side / 2.0, side, side)
 }

@@ -142,8 +142,60 @@ pub fn dwm_flush() {
     }
 }
 
-/// Оформление окна в Windows 11: тёмная рамка, без скруглений, цвет рамки, акриловый фон.
-pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool, round: bool) {
+/// Как Windows рисует фон под окном меню.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Backdrop {
+    /// Ничего: фон рисует само меню.
+    None,
+    /// Полупрозрачный цвет без размытия.
+    Tint(u32),
+    /// Размытие (акрил) с полупрозрачным цветом поверх.
+    Blur(u32),
+}
+
+/// Цвет фона для Windows: `0xAABBGGRR`.
+pub fn abgr(c: [f32; 4], alpha: f32) -> u32 {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b(alpha) << 24) | (b(c[2]) << 16) | (b(c[1]) << 8) | b(c[0])
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    state: u32,
+    flags: u32,
+    color: u32,
+    animation: u32,
+}
+
+#[repr(C)]
+struct CompositionData {
+    attrib: u32,
+    data: *mut core::ffi::c_void,
+    size: usize,
+}
+
+/// Размытие и прозрачность под окном (SetWindowCompositionAttribute: так же делают Start11 и Проводник).
+fn set_accent(hwnd: HWND, b: Backdrop) {
+    type Swca = unsafe extern "system" fn(HWND, *mut CompositionData) -> i32;
+    unsafe {
+        let Ok(user) = windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("user32.dll")) else { return };
+        let Some(f) = windows::Win32::System::LibraryLoader::GetProcAddress(user, windows::core::s!("SetWindowCompositionAttribute")) else { return };
+        let f: Swca = std::mem::transmute(f);
+        // 0 — выключено, 2 — полупрозрачный цвет, 4 — акрил (размытие с цветом).
+        let (state, color) = match b {
+            Backdrop::None => (0, 0),
+            Backdrop::Tint(c) => (2, c),
+            Backdrop::Blur(c) => (4, c),
+        };
+        let mut policy = AccentPolicy { state, flags: 2, color, animation: 0 };
+        let mut data = CompositionData { attrib: 19, data: &mut policy as *mut _ as *mut _, size: size_of::<AccentPolicy>() };
+        let _ = f(hwnd, &mut data);
+    }
+}
+
+/// Оформление окна в Windows 11: тёмная рамка, скругления по шаблону, цвет рамки, без тени,
+/// фон под окном (прозрачность и размытие).
+pub fn style_window(hwnd: HWND, border: [f32; 4], backdrop: Backdrop, round: bool) {
     unsafe {
         // Без анимации появления: Windows проигрывала её с ещё не нарисованным (серым) окном.
         let off: i32 = 1;
@@ -155,12 +207,13 @@ pub fn style_window(hwnd: HWND, border: [f32; 4], acrylic: bool, round: bool) {
         let c = border.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u32);
         let color: u32 = c[0] | (c[1] << 8) | (c[2] << 16);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const _ as *const _, 4);
-        let backdrop = if acrylic { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
-        let m = if acrylic { -1 } else { 0 };
-        let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+        // Системную подложку Windows 11 не используем: она светло-серая и почти не размывает.
+        let none = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none as *const _ as *const _, 4);
+        let margins = windows::Win32::UI::Controls::MARGINS::default();
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
+    set_accent(hwnd, backdrop);
 }
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");

@@ -87,6 +87,16 @@ impl Style {
         }
     }
 
+    /// Воздух между плитками по умолчанию: фон плитки рисуется с этим отступом внутрь.
+    pub fn gap(self) -> f32 {
+        match self {
+            Style::Windows11 => 0.0,
+            Style::Tiles | Style::Metro => 4.0,
+            Style::Rounded | Style::Glass => 6.0,
+            Style::Material => 8.0,
+        }
+    }
+
     /// Скруглённые углы самого окна меню.
     pub fn round_window(self) -> bool {
         matches!(self, Style::Rounded | Style::Material | Style::Glass)
@@ -144,6 +154,10 @@ pub struct Settings {
     pub show_hidden: bool,
     /// Чаще запускаемые программы выше в результатах поиска.
     pub rank_by_use: bool,
+    /// Размер шрифта в меню папок; 0 — как в Windows.
+    pub folder_font: f32,
+    /// Воздух между плитками; меньше нуля — как в шаблоне оформления.
+    pub tile_gap: f32,
 }
 
 impl Default for Settings {
@@ -168,6 +182,8 @@ impl Default for Settings {
             tray_icon: true,
             show_hidden: false,
             rank_by_use: true,
+            folder_font: 0.0,
+            tile_gap: -1.0,
         }
     }
 }
@@ -427,6 +443,10 @@ pub struct Item {
     /// Фон плитки, `#rrggbb` или `#rrggbbaa`; пусто — без фона.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub color: String,
+    /// Закрывать ли меню после запуска с этого ярлыка (для группы и списка — для всего внутри).
+    /// Нет значения — как у группы вокруг или как в настройках.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close: Option<bool>,
 }
 
 impl Default for Item {
@@ -447,6 +467,7 @@ impl Default for Item {
             fit: Fit::Contain,
             icon_scale: 1.0,
             color: String::new(),
+            close: None,
         }
     }
 }
@@ -502,6 +523,10 @@ fn default_page() -> Page {
 pub struct State {
     pub launches: std::collections::BTreeMap<String, u32>,
     pub page: usize,
+    /// Последние выбранные цвета (новые первыми).
+    pub recent_colors: Vec<String>,
+    /// Сохранённые цвета.
+    pub saved_colors: Vec<String>,
 }
 
 pub fn layout_path(dir: &Path) -> PathBuf {
@@ -549,6 +574,8 @@ pub fn sanitize(l: &mut Layout) {
     s.margin = fix(s.margin, 0.0, 400.0, 0.0);
     s.label_size = fix(s.label_size, 6.0, 72.0, 12.0);
     s.opacity = s.opacity.max(30);
+    s.folder_font = fix(s.folder_font, 0.0, 40.0, 0.0);
+    s.tile_gap = fix(s.tile_gap, -1.0, 40.0, -1.0);
     for p in &mut l.pages {
         for it in &mut p.items {
             it.w = fix(it.w, 8.0, 4000.0, 80.0);
@@ -605,6 +632,36 @@ pub fn parse_color(s: &str) -> Option<[f32; 4]> {
     }
 }
 
+/// Цвет `#rrggbb` (или `#rrggbbaa`, если прозрачность не полная).
+pub fn hex_color(c: [f32; 4]) -> String {
+    let b = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    if b[3] == 255 { format!("#{:02x}{:02x}{:02x}", b[0], b[1], b[2]) } else { format!("#{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]) }
+}
+
+/// Яркость цвета (0 — чёрный, 1 — белый).
+pub fn luminance(c: [f32; 4]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Цвета под выбранный фон меню: панели, линии и текст подстраиваются к фону, акцент остаётся.
+pub fn theme_for_bg(bg: &str, accent: &str) -> Theme {
+    let b = parse_color(bg).unwrap_or([0.07, 0.07, 0.08, 1.0]);
+    let light = luminance(b) > 0.55;
+    let toward = if light { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+    let mixed = |k: f32| hex_color([b[0] + (toward[0] - b[0]) * k, b[1] + (toward[1] - b[1]) * k, b[2] + (toward[2] - b[2]) * k, 1.0]);
+    Theme {
+        bg: hex_color([b[0], b[1], b[2], 1.0]),
+        panel: mixed(0.05),
+        line: mixed(0.14),
+        text: if light { "#1b1b1f".into() } else { "#e6e6e9".into() },
+        muted: if light { "#55565c".into() } else { "#9a9ba3".into() },
+        accent: accent.into(),
+        hover: mixed(0.09),
+        active: mixed(0.16),
+        field: mixed(0.03),
+    }
+}
+
 /// Раскрывает `%ПЕРЕМЕННЫЕ%` окружения в пути.
 pub fn expand_env(s: &str) -> String {
     let mut out = String::new();
@@ -638,6 +695,29 @@ pub fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_follows_background() {
+        let dark = theme_for_bg("#202830", "#5aa9ff");
+        assert_eq!(dark.bg, "#202830");
+        assert!(luminance(parse_color(&dark.text).unwrap()) > 0.8);
+        assert!(luminance(parse_color(&dark.panel).unwrap()) > luminance(parse_color(&dark.bg).unwrap()));
+        let light = theme_for_bg("#f2f2f2", "#5aa9ff");
+        assert!(luminance(parse_color(&light.text).unwrap()) < 0.2);
+        assert_eq!(hex_color([1.0, 0.0, 0.5, 1.0]), "#ff0080");
+        assert_eq!(hex_color([1.0, 0.0, 0.5, 0.5]), "#ff008080");
+    }
+
+    #[test]
+    fn close_rule_roundtrips() {
+        let mut it = Item::new(Kind::Text, 0.0, 0.0, 10.0, 10.0);
+        it.close = Some(false);
+        let s = toml::to_string(&it).unwrap();
+        let back: Item = toml::from_str(&s).unwrap();
+        assert_eq!(back.close, Some(false));
+        let plain: Item = toml::from_str(&toml::to_string(&Item::default()).unwrap()).unwrap();
+        assert_eq!(plain.close, None);
+    }
 
     #[test]
     fn default_layout_roundtrips() {

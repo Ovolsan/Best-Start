@@ -130,7 +130,6 @@ pub struct Input {
 #[derive(Clone, Copy)]
 pub enum InputFor {
     Rename(usize),
-    Color(usize),
     Args(usize),
     Target(usize),
     MenuSize,
@@ -170,7 +169,7 @@ pub struct App {
     pub(crate) layout: Layout,
     pub(crate) state: State,
     pub(crate) gfx: Gfx,
-    target: Option<Target>,
+    pub(crate) target: Option<Target>,
     pub(crate) apps: Vec<shell::App>,
     pub(crate) apps_loading: bool,
     apps_time: Option<Instant>,
@@ -190,8 +189,9 @@ pub struct App {
     pub(crate) sel: Option<usize>,
     pub(crate) kb: usize,
     pub(crate) scroll: HashMap<ListSrc, f32>,
-    undo: Vec<Layout>,
+    pub(crate) undo: Vec<Layout>,
     pub(crate) input: Option<Input>,
+    pub(crate) picker: Option<crate::picker::Picker>,
     pub(crate) toast: Option<(String, Instant)>,
     popup: Option<Popup>,
     pub(crate) modal: u32,
@@ -205,6 +205,8 @@ pub struct App {
     ptr_screen: POINT,
     /// «Не закрывать после запуска»: до этого времени меню возвращает себе фокус у только что запущенной программы.
     keep_until: Option<Instant>,
+    /// Закрыть ли меню после этого запуска: правило ярлыка, группы или списка, с которого запускают.
+    close_hint: Option<bool>,
     /// Окна, у которых фокус уже забирали (по одному разу на окно).
     reclaimed: Vec<isize>,
     /// После замены открывшегося обычного «Пуска» наш же Esc не должен закрыть меню.
@@ -227,7 +229,8 @@ pub fn run(dir: PathBuf, edit: bool) -> windows::core::Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DROPSHADOW,
+            // Без CS_DROPSHADOW: у меню не должно быть тени.
+            style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -312,6 +315,7 @@ impl App {
             kb: 0,
             scroll: HashMap::new(),
             undo: Vec::new(),
+            picker: None,
             input: None,
             toast: None,
             popup: None,
@@ -324,6 +328,7 @@ impl App {
             rects_at: Some(Instant::now()),
             ptr_screen: POINT::default(),
             keep_until: None,
+            close_hint: None,
             reclaimed: Vec::new(),
             ignore_esc_until: None,
         };
@@ -340,11 +345,11 @@ impl App {
         &self.layout.pages[self.page].items
     }
 
-    fn items_mut(&mut self) -> &mut Vec<Item> {
+    pub(crate) fn items_mut(&mut self) -> &mut Vec<Item> {
         &mut self.layout.pages[self.page].items
     }
 
-    fn apply_settings(&mut self) {
+    pub(crate) fn apply_settings(&mut self) {
         let s = &self.layout.settings;
         hooks::CATCH_WIN.store(s.catch_win_key, Ordering::Relaxed);
         hooks::CATCH_BUTTON.store(s.catch_start_button, Ordering::Relaxed);
@@ -356,13 +361,21 @@ impl App {
             self.tray = None;
         }
         let th = self.th();
-        winutil::style_window(self.hwnd, th.line, s.backdrop == Backdrop::Acrylic || s.style == config::Style::Glass, s.style.round_window());
+        // Непрозрачность — только у фона: значки и подписи остаются чёткими. Размытый фон — акрил Windows.
+        let alpha = s.opacity as f32 / 255.0;
+        let backdrop = if self.blurred() {
+            winutil::Backdrop::Blur(winutil::abgr(th.bg, alpha))
+        } else if s.opacity < 255 {
+            winutil::Backdrop::Tint(winutil::abgr(th.bg, alpha))
+        } else {
+            winutil::Backdrop::None
+        };
+        let round = s.style.round_window();
+        winutil::style_window(self.hwnd, th.line, backdrop, round);
         unsafe {
+            // Раньше прозрачность делалась прозрачностью всего окна — с ней размытие не работает.
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            if s.opacity < 255 {
-                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), s.opacity.max(30), LWA_ALPHA);
-            } else if ex & WS_EX_LAYERED.0 as isize != 0 {
+            if ex & WS_EX_LAYERED.0 as isize != 0 {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
             }
         }
@@ -490,6 +503,7 @@ impl App {
         self.size_px = (w, h);
         self.search.clear();
         self.overlay_apps = false;
+        self.close_hint = None;
         self.kb = 0;
         self.hover = None;
         self.hover_list = None;
@@ -528,6 +542,7 @@ impl App {
         if self.keep_until.take().is_some() {
             winutil::drop_topmost(self.hwnd);
         }
+        self.picker_cancel();
         self.close_panel();
         self.visible = false;
         self.input = None;
@@ -785,6 +800,9 @@ impl App {
             }
         }
         let mouse = kind == PT_MOUSE;
+        if self.picker.is_some() {
+            return self.picker_down(x, y, mouse);
+        }
         if self.input.is_some() {
             let (frame, field, ok, cancel) = self.input_rects();
             if ok.contains(x, y) {
@@ -910,6 +928,9 @@ impl App {
     }
 
     fn moved(&mut self, id: u32, flags: u32, x: f32, y: f32) {
+        if self.picker.is_some() {
+            return self.picker_move(x, y);
+        }
         let Some(press) = &self.press else {
             // Мышь или перо над меню без нажатия — подсветка.
             if flags & PF_INCONTACT == 0 && !self.edit {
@@ -1025,18 +1046,34 @@ impl App {
                 // Меню у панели задач растёт вверх, по центру — в обе стороны: край идёт за указателем.
                 let centered = self.layout.settings.place != Place::Cursor && winutil::taskbar_centered();
                 let (dx, dy) = (if centered { dx * 2.0 } else { dx }, dy);
+                let grid = self.layout.settings.grid;
+                let snap = |v: f32| if grid > 0.0 { (v / grid).round() * grid } else { v.round() };
+                let (old_w, old_h) = (self.layout.settings.width, self.layout.settings.height);
+                // Верхний и левый края сдвигают содержимое вместе с собой: убирается пустое место с той стороны,
+                // за которую тянут, а ярлыки не уезжают за противоположный край. Дальше крайнего ярлыка не сжимается.
+                let (min_x, min_y) = self.layout.pages.iter().flat_map(|p| p.items.iter()).fold((f32::MAX, f32::MAX), |(a, b), it| (a.min(it.x), b.min(it.y)));
                 let s = &mut self.layout.settings;
                 if e & 4 != 0 {
                     s.width = (w0 + dx).round().clamp(240.0, 3000.0);
                 }
                 if e & 1 != 0 {
-                    s.width = (w0 - dx).round().clamp(240.0, 3000.0);
+                    let want = (w0 - snap(dx)).clamp(240.0, 3000.0);
+                    s.width = want.max(old_w - min_x.max(0.0)).round();
                 }
                 if e & 8 != 0 {
                     s.height = (h0 + dy).round().clamp(200.0, 3000.0);
                 }
                 if e & 2 != 0 {
-                    s.height = (h0 - dy).round().clamp(200.0, 3000.0);
+                    let want = (h0 - snap(dy)).clamp(200.0, 3000.0);
+                    s.height = want.max(old_h - min_y.max(0.0)).round();
+                }
+                let (sx, sy) = (if e & 1 != 0 { s.width - old_w } else { 0.0 }, if e & 2 != 0 { s.height - old_h } else { 0.0 });
+                let sx = if centered { sx / 2.0 } else { sx };
+                if sx != 0.0 || sy != 0.0 {
+                    for it in self.layout.pages.iter_mut().flat_map(|p| p.items.iter_mut()) {
+                        it.x += sx;
+                        it.y += sy;
+                    }
                 }
                 // Окно двигается вместе с краем, поэтому сдвиг считаем по экрану, а не по окну.
                 let (x, y, w, h) = self.place();
@@ -1067,6 +1104,9 @@ impl App {
     }
 
     fn up(&mut self, id: u32, flags: u32, x: f32, y: f32) {
+        if self.picker.is_some() {
+            return self.picker_up();
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD);
             let _ = ReleaseCapture();
@@ -1168,7 +1208,8 @@ impl App {
     fn launched(&mut self, res: Result<(), String>) {
         match res {
             Ok(()) => {
-                if self.layout.settings.close_after_launch {
+                let close = self.close_hint.take().unwrap_or(self.layout.settings.close_after_launch);
+                if close {
                     self.hide();
                 } else {
                     // Меню остаётся открытым: программа открывается за ним, можно запустить ещё.
@@ -1180,8 +1221,46 @@ impl App {
                     unsafe { SetTimer(Some(self.hwnd), TIMER_KEEP, 150, None) };
                 }
             }
-            Err(e) => self.toast(&format!("Не удалось открыть: {e}")),
+            Err(e) => {
+                self.close_hint = None;
+                self.toast(&format!("Не удалось открыть: {e}"))
+            }
         }
+    }
+
+    /// Вид меню папок: свой размер шрифта из настроек и цвета меню.
+    fn folder_look(&self) -> menus::Look {
+        let s = &self.layout.settings;
+        let th = self.th();
+        let c = |v: [f32; 4]| {
+            let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
+            b(v[0]) | (b(v[1]) << 8) | (b(v[2]) << 16)
+        };
+        menus::Look {
+            font_px: if s.folder_font > 0.0 { (s.folder_font * self.scale).round() as i32 } else { 0 },
+            family: s.font.clone(),
+            bg: c(th.panel),
+            text: c(th.text),
+            muted: c(th.muted),
+            hover: c(th.active),
+        }
+    }
+
+    /// Закрывать ли меню после запуска с ярлыка `i`: его правило, иначе правило самой маленькой группы
+    /// вокруг него, иначе настройка.
+    fn close_rule(&self, i: usize) -> bool {
+        let items = self.items();
+        let Some(it) = items.get(i) else { return self.layout.settings.close_after_launch };
+        if let Some(c) = it.close {
+            return c;
+        }
+        items
+            .iter()
+            .enumerate()
+            .filter(|(k, g)| *k != i && g.is_group() && g.close.is_some() && it.inside(g))
+            .min_by(|a, b| (a.1.w * a.1.h).total_cmp(&(b.1.w * b.1.h)))
+            .and_then(|(_, g)| g.close)
+            .unwrap_or(self.layout.settings.close_after_launch)
     }
 
     fn keeping(&self) -> bool {
@@ -1211,6 +1290,7 @@ impl App {
 
     fn activate(&mut self, i: usize) {
         let Some(it) = self.items().get(i).cloned() else { return };
+        self.close_hint = Some(self.close_rule(i));
         match it.kind {
             Kind::Shortcut { target, args, workdir, admin } => {
                 self.count(&target);
@@ -1259,6 +1339,10 @@ impl App {
 
     fn activate_entry(&mut self, src: ListSrc, e: usize) {
         let Some((_, entries)) = self.list_geo(src) else { return };
+        self.close_hint = match src {
+            ListSrc::Item(i) => Some(self.close_rule(i)),
+            _ => None,
+        };
         match entries.get(e) {
             Some(Entry::App(a)) => {
                 let Some(app) = self.apps.get(*a) else { return };
@@ -1311,6 +1395,9 @@ impl App {
 
     fn key(&mut self, vk: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if self.picker.is_some() {
+            return self.picker_key(vk, ctrl);
+        }
         if let Some(inp) = &mut self.input {
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE => self.input = None,
@@ -1404,6 +1491,9 @@ impl App {
         }
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
+        if self.picker.is_some() {
+            return self.picker_char(s);
+        }
         if let Some(inp) = &mut self.input {
             inp.field.insert(s);
             self.render();
@@ -1426,6 +1516,7 @@ impl App {
         if self.search.trim().is_empty() {
             return;
         }
+        self.close_hint = None;
         let results = self.results();
         let pick = results.iter().filter(|e| !matches!(e, Entry::Header(_))).nth(self.kb).copied();
         match pick {
@@ -1462,16 +1553,6 @@ impl App {
             InputFor::Rename(i) => {
                 if let Some(it) = self.items_mut().get_mut(i) {
                     it.label = text;
-                }
-            }
-            InputFor::Color(i) => {
-                if text.is_empty() || config::parse_color(&text).is_some() {
-                    if let Some(it) = self.items_mut().get_mut(i) {
-                        it.color = text;
-                    }
-                } else {
-                    self.undo.pop();
-                    return self.toast("Цвет пишется так: #2b3b52 или #2b3b5280");
                 }
             }
             InputFor::Args(i) => {
@@ -1627,6 +1708,18 @@ impl App {
             }
             _ => {}
         }
+        // Закрывать ли меню после запуска: у ярлыка, у списка программ и у группы (для всего внутри).
+        if matches!(it.kind, Kind::Shortcut { .. } | Kind::Folder { .. } | Kind::System { .. } | Kind::Apps { .. } | Kind::Group { .. }) {
+            let what = if it.is_group() { "Как в настройках (для всего в группе)" } else { "Как у группы или в настройках" };
+            v.push(M::sub(
+                "После запуска",
+                vec![
+                    M::check(C_CLOSE_RULE, what, it.close.is_none()),
+                    M::check(C_CLOSE_RULE + 1, "Закрывать меню", it.close == Some(true)),
+                    M::check(C_CLOSE_RULE + 2, "Не закрывать меню", it.close == Some(false)),
+                ],
+            ));
+        }
         if !self.edit {
             if !v.is_empty() {
                 v.push(M::Sep);
@@ -1768,6 +1861,7 @@ impl App {
                     Ctx::App(a) => self.apps[a].target.clone(),
                     _ => return,
                 };
+                self.close_hint = item.map(|i| self.close_rule(i));
                 let (args, wd) = match item.map(|i| &self.items()[i].kind) {
                     Some(Kind::Shortcut { args, workdir, .. }) => (args.clone(), workdir.clone()),
                     _ => (String::new(), String::new()),
@@ -1884,8 +1978,7 @@ impl App {
             }
             C_COLOR => {
                 if let Some(i) = item {
-                    let cur = self.items()[i].color.clone();
-                    self.ask(InputFor::Color(i), "Цвет фона", if cur.is_empty() { "#26282d".into() } else { cur }, "#rrggbb или #rrggbbaa (последние две цифры — прозрачность). Пусто — без фона");
+                    self.open_picker(crate::picker::ColorFor::Item(i));
                 }
                 return;
             }
@@ -2025,6 +2118,11 @@ impl App {
             C_COLOR_NONE => {
                 if let Some(i) = item {
                     self.items_mut()[i].color.clear();
+                }
+            }
+            id if (C_CLOSE_RULE..C_CLOSE_RULE + 3).contains(&id) => {
+                if let Some(i) = item {
+                    self.items_mut()[i].close = [None, Some(true), Some(false)][(id - C_CLOSE_RULE) as usize];
                 }
             }
             C_ADMIN_TOGGLE => {
@@ -2191,7 +2289,7 @@ impl App {
         match choice {
             Some(Choice::Cmd(id)) => self.command(id, ctx),
             Some(Choice::Shell(item)) => self.open_shell(item),
-            None => {}
+            None => self.close_hint = None,
         }
     }
 
@@ -2315,7 +2413,8 @@ fn run_popup(hwnd: HWND) {
             });
         }
         Popup::Folder { pt, target } => {
-            let choice = menus::track_folder(hwnd, pt, &target, icon_px, hidden);
+            let look = with_app(|a| a.folder_look()).unwrap_or_default();
+            let choice = menus::track_folder(hwnd, pt, &target, icon_px, hidden, look);
             with_app(|a| {
                 a.modal -= 1;
                 a.popup_choice(Ctx::Empty(0.0, 0.0), choice);
@@ -2374,6 +2473,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_APP_POPUP => {
             run_popup(hwnd);
             return LRESULT(0);
+        }
+        WM_MEASUREITEM => {
+            let m = unsafe { &mut *(lp.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT) };
+            if menus::on_measure(m) {
+                return LRESULT(1);
+            }
+        }
+        WM_DRAWITEM => {
+            let d = unsafe { &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
+            if menus::on_draw(d) {
+                return LRESULT(1);
+            }
         }
         WM_INITMENUPOPUP => {
             menus::on_init_popup(HMENU(wp.0 as *mut _));
@@ -2647,6 +2758,7 @@ const C_PWR: u32 = 250;
 const C_SHOW: u32 = 280;
 const C_MARGIN: u32 = 285;
 const C_SETTINGS: u32 = 290;
+const C_CLOSE_RULE: u32 = 295;
 
 const LABEL_SIZES: [f32; 12] = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 32.0];
 const ICON_SCALES: [f32; 8] = [0.4, 0.5, 0.65, 0.8, 1.0, 1.15, 1.3, 1.5];
@@ -2657,7 +2769,7 @@ const MARGINS: [f32; 5] = [0.0, 4.0, 8.0, 12.0, 24.0];
 const OPACITY: [u8; 5] = [255, 235, 210, 185, 155];
 
 /// Клавиши правки строки ввода. `true` — клавиша обработана.
-fn edit_key(f: &mut Field, k: VIRTUAL_KEY, ctrl: bool) -> bool {
+pub(crate) fn edit_key(f: &mut Field, k: VIRTUAL_KEY, ctrl: bool) -> bool {
     match k {
         VK_BACK => f.backspace(ctrl),
         VK_DELETE => f.delete(),

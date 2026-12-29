@@ -10,6 +10,7 @@ mod gfx;
 mod hooks;
 mod images;
 mod menus;
+mod picker;
 mod settings;
 mod shell;
 mod view;

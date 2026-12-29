@@ -385,6 +385,25 @@ impl Painter<'_> {
         self.draw_text(s, r, t, false);
     }
 
+    /// Одна строка: влезает — по выравниванию `t`, не влезает — с начала строки,
+    /// а всё, что не поместилось в `r`, обрезано (без многоточия).
+    pub fn line_text(&self, s: &str, r: Rect, t: &Text) {
+        if s.is_empty() || r.w() < 1.0 {
+            return;
+        }
+        let mut t = *t;
+        t.wrap = false;
+        t.trim = false;
+        let w = self.gfx.text_width(s, &t);
+        let rr = if w > r.w() {
+            t.h = Align::Start;
+            Rect { r: r.l + w + 8.0, ..r }
+        } else {
+            r
+        };
+        self.clip(r, |p| p.text(s, rr, &t));
+    }
+
     /// Значок из шрифта Segoe Fluent Icons.
     pub fn glyph(&self, g: char, r: Rect, size: f32, c: Color) {
         let mut buf = [0u8; 4];

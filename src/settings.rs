@@ -22,12 +22,19 @@ const ROW: f32 = 34.0;
 /// Готовые цвета акцента.
 const SWATCHES: [&str; 8] = ["#5aa9ff", "#4cc2ff", "#3ddc97", "#ffb347", "#ff6b6b", "#d0bcff", "#f78fb3", "#c8c8d0"];
 const GRIDS: [f32; 4] = [0.0, 4.0, 8.0, 16.0];
+/// Готовые цвета фона меню.
+const BG_SWATCHES: [&str; 8] = ["#111214", "#1c1c1c", "#000000", "#1d2633", "#1c2a22", "#2a1f2c", "#2d2d30", "#f3f3f3"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Id {
     Close,
     Style(usize),
     Swatch(usize),
+    BgSwatch(usize),
+    /// Окно выбора цвета: 0 — акцент, 1 — фон меню.
+    Palette(usize),
+    FolderFont(i32),
+    TileGap(i32),
     AccentField,
     Backdrop(bool),
     Opacity(i32),
@@ -117,8 +124,8 @@ impl App {
         let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — настройки"), WS_POPUP, 0, 0, 380, 600, Some(self.hwnd), None, hinst, None) };
         let Ok(hwnd) = hwnd else { return };
         let th = self.th();
-        winutil::style_window(hwnd, th.line, false, self.layout.settings.style.round_window());
-        let font = Field::new(self.layout.settings.font.clone());
+        winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
+        let font = Field::new(String::new());
         let accent = Field::new(self.layout.theme.accent.clone());
         self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, focus: None });
         self.place_panel();
@@ -221,27 +228,38 @@ impl App {
             push(&mut v, Rect::xywh(PAD + k as f32 * (sw + 8.0), y, sw, sw), Kind::Swatch((*c).into(), on), Some(Id::Swatch(k)));
         }
         y += sw + 8.0;
-        push(&mut v, Rect::xywh(PAD, y, inner, ROW), Kind::Field, Some(Id::AccentField));
+        push(&mut v, Rect::xywh(PAD, y, inner - 110.0, ROW), Kind::Field, Some(Id::AccentField));
+        push(&mut v, Rect::xywh(W - PAD - 102.0, y, 102.0, ROW), Kind::Button("Палитра…".into(), false), Some(Id::Palette(0)));
         y += ROW + 6.0;
 
-        header(&mut v, &mut y, "Фон");
-        buttons(&mut v, &mut y, &self.gfx, vec![("Сплошной".into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), ("Размытый (акрил)".into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
-        stepper(&mut v, &mut y, "Непрозрачность", format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
+        header(&mut v, &mut y, "Фон меню");
+        for (k, c) in BG_SWATCHES.iter().enumerate() {
+            let on = self.layout.theme.bg.eq_ignore_ascii_case(c);
+            push(&mut v, Rect::xywh(PAD + k as f32 * (sw + 8.0), y, sw, sw), Kind::Swatch((*c).into(), on), Some(Id::BgSwatch(k)));
+        }
+        y += sw + 8.0;
+        buttons(&mut v, &mut y, &self.gfx, vec![("Свой цвет…".into(), false, Id::Palette(1))]);
+        buttons(&mut v, &mut y, &self.gfx, vec![("Сплошной".into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), ("Размытый".into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
+        stepper(&mut v, &mut y, "Непрозрачность фона", format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
+        push(&mut v, Rect::xywh(PAD, y, inner, 34.0), Kind::Label("Прозрачен только фон, значки и подписи остаются чёткими. Размытие видно, когда непрозрачность ниже 100%.".into()), None);
+        y += 38.0;
 
         header(&mut v, &mut y, "Шрифт");
+        push(&mut v, Rect::xywh(PAD, y, inner, 36.0), Kind::Label(format!("Сейчас: {}. Чтобы сменить, введите название в поле ниже — появятся подходящие шрифты.", s.font)), None);
+        y += 38.0;
         push(&mut v, Rect::xywh(PAD, y, inner, ROW), Kind::Field, Some(Id::FontField));
         y += ROW + 4.0;
-        // Подсказки: шрифты, в имени которых есть набранное (пусто — все), каждый своим начертанием.
-        let q = p.font.text.trim().to_lowercase();
-        let fams = self.gfx.families();
-        let exact = fams.iter().any(|f| f.to_lowercase() == q);
-        let list: Vec<(usize, &String)> = fams.iter().enumerate().filter(|(_, f)| q.is_empty() || exact || f.to_lowercase().contains(&q)).take(if p.focus == Some(Id::FontField) { 60 } else { 8 }).collect();
-        for (k, f) in list {
-            push(&mut v, Rect::xywh(PAD, y, inner, 30.0), Kind::Font(f.clone(), *f == s.font), Some(Id::Font(k)));
+        // Подсказки — только шрифты, подходящие к набранному, каждый своим начертанием.
+        for (k, f) in self.font_matches(&p.font.text).into_iter().take(8) {
+            let on = f == s.font;
+            push(&mut v, Rect::xywh(PAD, y, inner, 30.0), Kind::Font(f, on), Some(Id::Font(k)));
             y += 30.0;
         }
         y += 6.0;
         stepper(&mut v, &mut y, "Размер подписей", format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
+        let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "Как в Windows".into() };
+        stepper(&mut v, &mut y, "Шрифт в меню папок", ff, Id::FolderFont(-1), Id::FolderFont(1));
+        stepper(&mut v, &mut y, "Отступ между плитками", format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
 
         header(&mut v, &mut y, "Меню");
         stepper(&mut v, &mut y, "Ширина", format!("{}", s.width), Id::Width(-1), Id::Width(1));
@@ -321,7 +339,7 @@ impl App {
                         }
                     }
                     Kind::Field => {
-                        let (f, hint) = if c.id == Some(Id::FontField) { (&p.font, "Название шрифта") } else { (&p.accent, "#rrggbb") };
+                        let (f, hint) = if c.id == Some(Id::FontField) { (&p.font, "Введите название шрифта…") } else { (&p.accent, "#rrggbb") };
                         paint_field(g, &th, r, f, hint, rad.min(8.0), p.focus == c.id);
                     }
                     Kind::Font(name, on) => {
@@ -542,12 +560,40 @@ impl App {
         Some(LRESULT(0))
     }
 
+    /// Шрифты, подходящие к набранному: сначала те, что начинаются с него, потом те, где оно внутри.
+    /// Пусто — ничего (список «первых по алфавиту» не нужен).
+    fn font_matches(&self, typed: &str) -> Vec<(usize, String)> {
+        let q = typed.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let fams = self.gfx.families();
+        let mut out: Vec<(u8, usize, String)> = fams
+            .iter()
+            .enumerate()
+            .filter_map(|(k, f)| {
+                let l = f.to_lowercase();
+                let rank = if l == q { 0 } else if l.starts_with(&q) { 1 } else if l.split([' ', '-']).any(|w| w.starts_with(&q)) { 2 } else if l.contains(&q) { 3 } else { return None };
+                Some((rank, k, f.clone()))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.into_iter().map(|(_, k, f)| (k, f)).collect()
+    }
+
     fn apply_field(&mut self, id: Id) {
         let Some(p) = &self.panel else { return };
         match id {
             Id::FontField => {
-                let name = p.font.text.trim().to_string();
-                if !name.is_empty() && name != self.layout.settings.font {
+                // Enter — лучший подходящий шрифт.
+                let Some((_, name)) = self.font_matches(&p.font.text).into_iter().next() else {
+                    return self.toast("Такого шрифта нет");
+                };
+                if let Some(p) = &mut self.panel {
+                    p.font = Field::new(String::new());
+                    p.focus = None;
+                }
+                if name != self.layout.settings.font {
                     self.change(|a| a.layout.settings.font = name);
                 }
             }
@@ -582,10 +628,13 @@ impl App {
                     a.layout.theme = st.theme(&accent);
                     if st == Style::Glass {
                         a.layout.settings.backdrop = Backdrop::Acrylic;
+                        if a.layout.settings.opacity >= 255 {
+                            a.layout.settings.opacity = 153;
+                        }
                     }
                 });
                 if let Some(p) = &self.panel {
-                    winutil::style_window(p.hwnd, self.th().line, false, st.round_window());
+                    winutil::style_window(p.hwnd, self.th().line, winutil::Backdrop::None, st.round_window());
                 }
             }
             Id::Swatch(k) => {
@@ -595,7 +644,33 @@ impl App {
                 }
                 self.change(|a| a.layout.theme.accent = c);
             }
-            Id::Backdrop(on) => self.change(|a| a.layout.settings.backdrop = if on { Backdrop::Acrylic } else { Backdrop::Solid }),
+            Id::BgSwatch(k) => {
+                let c = BG_SWATCHES[k];
+                self.change(|a| {
+                    let accent = a.layout.theme.accent.clone();
+                    a.layout.theme = crate::config::theme_for_bg(c, &accent);
+                });
+            }
+            Id::Palette(k) => self.open_picker(if k == 0 { crate::picker::ColorFor::Accent } else { crate::picker::ColorFor::MenuBg }),
+            Id::FolderFont(d) => self.change(|a| {
+                let v = a.layout.settings.folder_font;
+                a.layout.settings.folder_font = match (v, d) {
+                    (v, d) if v <= 0.0 && d > 0 => 9.0,
+                    (v, d) if v <= 9.0 && d < 0 => 0.0,
+                    (v, d) => (v + d as f32).clamp(0.0, 32.0),
+                };
+            }),
+            Id::TileGap(d) => self.change(|a| {
+                let v = a.tile_gap();
+                a.layout.settings.tile_gap = (v + d as f32 * 2.0).clamp(0.0, 32.0);
+            }),
+            Id::Backdrop(on) => self.change(|a| {
+                a.layout.settings.backdrop = if on { Backdrop::Acrylic } else { Backdrop::Solid };
+                // Размытие видно только сквозь полупрозрачный фон.
+                if on && a.layout.settings.opacity >= 255 {
+                    a.layout.settings.opacity = 166;
+                }
+            }),
             Id::Opacity(d) => self.change(|a| {
                 let v = a.layout.settings.opacity as i32 + d * 13;
                 a.layout.settings.opacity = v.clamp(77, 255) as u8;

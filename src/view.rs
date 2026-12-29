@@ -214,32 +214,48 @@ impl App {
         self.layout.settings.style.radius()
     }
 
+    /// Воздух между плитками.
+    pub(crate) fn tile_gap(&self) -> f32 {
+        let s = &self.layout.settings;
+        if s.tile_gap >= 0.0 { s.tile_gap } else { s.style.gap() }
+    }
+
+    /// Размытый фон: выбран в настройках или в шаблоне «Стекло».
+    pub(crate) fn blurred(&self) -> bool {
+        let s = &self.layout.settings;
+        s.backdrop == crate::config::Backdrop::Acrylic || s.style == Style::Glass
+    }
+
+    /// Фон меню рисуем сами (непрозрачный), иначе его рисует Windows с прозрачностью и размытием.
+    pub(crate) fn opaque_bg(&self) -> bool {
+        !self.blurred() && self.layout.settings.opacity >= 255
+    }
+
     pub(crate) fn paint(&self, p: &Painter) {
         let th = self.th();
         let s = &self.layout.settings;
         let full = Rect::xywh(0.0, 0.0, s.width, s.height);
-        let acrylic = s.backdrop == crate::config::Backdrop::Acrylic || s.style == Style::Glass;
-        p.fill(full, if acrylic { [th.bg[0], th.bg[1], th.bg[2], 0.62] } else { th.bg });
+        // Полупрозрачный и размытый фон рисует сама Windows под окном (см. winutil::style_window),
+        // здесь фон — только у непрозрачного меню.
+        if self.opaque_bg() {
+            p.fill(full, th.bg);
+        }
+        let overlay = self.overlay_rect();
 
         if self.edit {
             self.paint_grid(p, &th);
         }
         let items = self.items();
+        // Список поверх поля: ярлыки под ним не рисуем (фон может быть прозрачным), кроме строки поиска.
+        let shown = |it: &Item| overlay.is_none() || matches!(it.kind, Kind::Search);
         // Рамки групп — снизу, под ярлыками.
-        for (i, it) in items.iter().enumerate().filter(|(_, it)| it.is_group()) {
+        for (i, it) in items.iter().enumerate().filter(|(_, it)| it.is_group() && shown(it)) {
             self.paint_item(p, &th, i, it);
         }
-        for (i, it) in items.iter().enumerate().filter(|(_, it)| !it.is_group()) {
+        for (i, it) in items.iter().enumerate().filter(|(_, it)| !it.is_group() && shown(it)) {
             self.paint_item(p, &th, i, it);
         }
-        if let Some(r) = self.overlay_rect() {
-            // Под списком — сплошной фон, кроме строки поиска.
-            let keep = self.search_rect().filter(|_| !self.search.trim().is_empty());
-            match keep {
-                Some(sr) if sr.t > s.height * 0.5 => p.fill(Rect { b: sr.t - 4.0, ..full }, th.bg),
-                Some(sr) => p.fill(Rect { t: sr.b + 4.0, ..full }, th.bg),
-                None => p.fill(full, th.bg),
-            }
+        if let Some(r) = overlay {
             if self.overlay_apps && self.search.trim().is_empty() {
                 let bar = Rect { b: r.t + 32.0, ..r };
                 p.fill_round(Rect { r: bar.l + 32.0, ..bar }, self.radius(), th.panel);
@@ -254,8 +270,7 @@ impl App {
             }
         }
         if let Some(src) = self.alphabet {
-            if let Some((geo, _)) = self.list_geo(src) {
-                p.fill(geo.rect, [th.bg[0], th.bg[1], th.bg[2], 0.96]);
+            if self.list_geo(src).is_some() {
                 for (c, cell, _) in self.alphabet_cells(src) {
                     p.fill_round(cell, self.radius().min(cell.h() / 2.0), th.panel);
                     p.text(&c.to_string(), cell, &Text::new(18.0, th.accent).center().bold(true));
@@ -289,6 +304,7 @@ impl App {
             p.stroke_round(r, self.radius(), th.line, 1.0);
             p.text(msg, r.inset(6.0), &t);
         }
+        self.paint_picker(p);
         if let Some(inp) = &self.input {
             p.fill(full, [0.0, 0.0, 0.0, 0.55]);
             let rad = self.radius();
@@ -450,6 +466,11 @@ impl App {
             _ => {}
         }
         let tile = matches!(it.kind, Kind::Shortcut { .. } | Kind::Folder { .. } | Kind::System { .. });
+        // Воздух между плитками: фон, подсветка, значок и подпись — внутри плитки с отступом.
+        let gap = if tile { self.tile_gap() / 2.0 } else { 0.0 };
+        let inner = Item { x: it.x + gap, y: it.y + gap, w: (it.w - 2.0 * gap).max(8.0), h: (it.h - 2.0 * gap).max(8.0), ..it.clone() };
+        let it = &inner;
+        let r = Rect::xywh(it.x, it.y, it.w, it.h);
         let bg = if !it.color.is_empty() { Some(self.color(&it.color, th.panel)) } else if tile { self.tile_bg(th) } else { None };
         if let Some(c) = bg {
             p.fill_round(r, rad, c);
@@ -477,26 +498,24 @@ impl App {
             let box_r = r.inset(4.0).offset(it.label_dx, it.label_dy);
             return p.text(&label_text, Rect { b: box_r.b + 1000.0, ..box_r }, &t.wrap(true).v(Align::Start).h(h));
         }
-        // Подпись целиком: без многоточия и без уменьшения — длинная выходит за плитку.
-        let big = 1000.0;
+        // Подпись — одна строка, без уменьшения и многоточия: что не влезло в плитку, обрезано.
         let (rect, t) = match it.label_pos {
-            LabelPos::Below => (Rect { b: lr.t + big, ..lr }, t.h(Align::Center).v(Align::Start).wrap(true)),
-            LabelPos::Above => (Rect { t: lr.b - big, ..lr }, t.h(Align::Center).v(Align::End).wrap(true)),
-            LabelPos::Right => (Rect { r: lr.l + big, ..lr }, t.h(Align::Start).v(Align::Center)),
-            LabelPos::Left => (Rect { l: lr.r - big, ..lr }, t.h(Align::End).v(Align::Center)),
+            LabelPos::Below | LabelPos::Above => (Rect { l: r.l + 2.0, r: r.r - 2.0, ..lr }, t.h(Align::Center).v(Align::Center)),
+            LabelPos::Right => (Rect { r: r.r - 2.0, ..lr }, t.h(Align::Start).v(Align::Center)),
+            LabelPos::Left => (Rect { l: r.l + 2.0, ..lr }, t.h(Align::End).v(Align::Center)),
             LabelPos::Inside | LabelPos::Hidden => {
                 p.fill_round(lr, 0.0, [0.0, 0.0, 0.0, 0.45]);
-                (Rect { l: lr.l - big / 2.0, r: lr.r + big / 2.0, ..lr }, t.h(Align::Center).v(Align::Center))
+                (Rect { l: r.l + 2.0, r: r.r - 2.0, ..lr }, t.h(Align::Center).v(Align::Center))
             }
         };
-        p.text(&label_text, rect, &t);
+        p.line_text(&label_text, rect, &t);
     }
 
     fn paint_icon(&self, p: &Painter, th: &Theme, it: &Item, area: Rect, label_inside: bool) {
         let scale = self.scale;
         let dir = self.dir.clone();
         if !it.image.is_empty() {
-            let box_r = if it.fit == Fit::Contain { icon_square(area, it.icon_scale / 0.78) } else { area };
+            let box_r = if it.fit == Fit::Contain { icon_square(area, it.icon_scale / crate::geom::ICON_FILL) } else { area };
             let box_r = if it.fit == Fit::Contain && area.w() != area.h() {
                 // Вписываем в всю область значка, а не только в квадрат.
                 let k = it.icon_scale.clamp(0.1, 3.0);
@@ -542,6 +561,10 @@ impl App {
 
     fn paint_list(&self, p: &Painter, th: &Theme, src: ListSrc) {
         let Some((geo, entries)) = self.list_geo(src) else { return };
+        // Открыта сетка букв: список под ней не рисуем.
+        if self.alphabet == Some(src) {
+            return;
+        }
         if self.apps.is_empty() && self.search.trim().is_empty() {
             p.text(if self.apps_loading { "Загружаю список программ…" } else { "Список программ пуст" }, geo.rect, &Text::new(12.0, th.muted).center());
             return;
