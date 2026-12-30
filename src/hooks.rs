@@ -1,11 +1,11 @@
 //! Перехват открытия «Пуска» без мода Windhawk (запасной путь).
 //!
-//! С модом всё ловит сам Проводник, и эти перехваты молчат. Без мода:
-//! - клавиша Win — низкоуровневый перехват клавиатуры: одиночное нажатие открывает это меню,
-//!   сочетания (Win+E, Win+R…) работают как обычно;
-//! - щелчок мышью по кнопке «Пуск» — низкоуровневый перехват мыши;
-//! - перо, палец и всё остальное — если обычный «Пуск» всё же открылся, он сразу закрывается
-//!   и вместо него показывается это меню (может мелькнуть).
+//! - клавиша Win — низкоуровневый перехват клавиатуры, всегда (и с модом тоже: на части сборок
+//!   Windows 11 клавиша Win открывает «Пуск» мимо функции, которую перехватывает мод). Одиночное
+//!   нажатие открывает это меню, сочетания (Win+E, Win+R…) работают как обычно;
+//! - щелчок мышью по кнопке «Пуск» — низкоуровневый перехват мыши (с модом его делает мод);
+//! - если обычный «Пуск» всё же открылся (перо, палец, окно администратора, мод не сработал),
+//!   он сразу закрывается и вместо него показывается это меню (может мелькнуть).
 //!
 //! Перехваты работают в отдельном потоке, чтобы занятое меню не тормозило мышь и клавиатуру.
 
@@ -42,6 +42,9 @@ static START_RECTS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
 
 /// Неназначенная клавиша: её нажатие между Win и отпусканием Win не даёт Windows открыть свой «Пуск».
 const MASK_VK: u16 = 0xE8;
+/// Метка своих нажатий, чтобы не ловить их же. Чужие программные нажатия (переназначение клавиш,
+/// экранные клавиатуры) ловим как обычные.
+const OWN_INPUT: usize = 0x42_53_54_41;
 
 pub fn toggle_message() -> u32 {
     let m = TOGGLE.load(Ordering::Relaxed);
@@ -68,6 +71,12 @@ pub fn mod_active() -> bool {
 
 fn now_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Окно меню есть (иначе клавишу Win не трогаем: пусть откроется обычный «Пуск»).
+fn main_running() -> bool {
+    let main = HWND(MAIN.load(Ordering::Relaxed) as *mut _);
+    !main.is_invalid() && unsafe { IsWindow(Some(main)).as_bool() }
 }
 
 fn post(source: usize) {
@@ -106,7 +115,7 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 },
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: OWN_INPUT },
         },
     }
 }
@@ -115,11 +124,11 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     unsafe {
         if code == HC_ACTION as i32 {
             let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-            let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
+            let own = k.dwExtraInfo == OWN_INPUT;
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let vk = k.vkCode as u16;
             let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
-            if !injected {
+            if !own {
                 if is_win {
                     if down {
                         if !WIN_DOWN.swap(true, Ordering::Relaxed) {
@@ -127,7 +136,12 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         }
                     } else {
                         let alone = WIN_DOWN.swap(false, Ordering::Relaxed) && !COMBO.load(Ordering::Relaxed);
-                        if alone && CATCH_WIN.load(Ordering::Relaxed) && now_ms() > ALLOW_STOCK_UNTIL.load(Ordering::Relaxed) && !mod_active() {
+                        if alone && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                            // Shift + Win — обычный «Пуск» нарочно.
+                            ALLOW_STOCK_UNTIL.store(now_ms() + 1500, Ordering::Relaxed);
+                            return CallNextHookEx(None, code, wp, lp);
+                        }
+                        if alone && CATCH_WIN.load(Ordering::Relaxed) && now_ms() > ALLOW_STOCK_UNTIL.load(Ordering::Relaxed) && main_running() {
                             // Отпускание Win заменяем на «маска + отпускание»: Windows видит сочетание и свой «Пуск» не открывает.
                             let inputs = [key_input(MASK_VK, false), key_input(MASK_VK, true), key_input(vk, true)];
                             SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -152,6 +166,10 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 WM_LBUTTONDOWN if CATCH_BUTTON.load(Ordering::Relaxed) => {
                     let hit = START_RECTS.lock().map(|r| r.iter().any(|r| PtInRect(r, m.pt).as_bool())).unwrap_or(false);
                     let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                    if hit && shift {
+                        // Shift + щелчок по «Пуску» — обычный «Пуск» нарочно: запасной перехват его не закрывает.
+                        ALLOW_STOCK_UNTIL.store(now_ms() + 1500, Ordering::Relaxed);
+                    }
                     if hit && !shift && !mod_active() {
                         SWALLOW_UP.store(true, Ordering::Relaxed);
                         post(FROM_BUTTON);
@@ -180,7 +198,9 @@ unsafe extern "system" fn foreground(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, 
     if !crate::winutil::exe_of_pid(pid).is_some_and(|e| e.eq_ignore_ascii_case("StartMenuExperienceHost.exe")) {
         return;
     }
-    if mod_active() {
+    // С модом обычный «Пуск» открываться не должен; открылся — значит, мод его пропустил
+    // (Shift в моде, другая сборка Windows), и меню всё равно подменяем.
+    if !main_running() {
         return;
     }
     // Обычный «Пуск» открылся (пером, пальцем, Ctrl+Esc…): закрываем и показываем своё меню.
