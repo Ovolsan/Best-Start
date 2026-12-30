@@ -47,6 +47,7 @@ enum Id {
     Place(usize),
     Margin(i32),
     Toggle(usize),
+    Elevate,
     Export,
     Import,
     Folder,
@@ -85,7 +86,7 @@ pub struct Panel {
 }
 
 /// Переключатели «Поведение»: подпись и поле настроек.
-const TOGGLES: [&str; 11] = [
+const TOGGLES: [&str; 10] = [
     "Закрывать меню после запуска программы",
     "Набор текста — сразу поиск",
     "Enter без результатов — выполнить как команду",
@@ -96,7 +97,6 @@ const TOGGLES: [&str; 11] = [
     "Перехват кнопки «Пуск» без мода и подмена обычного «Пуска»",
     "Значок в трее",
     "Запускать вместе с Windows",
-    "С правами администратора — открывается и над играми, запущенными от администратора",
 ];
 
 impl App {
@@ -112,8 +112,7 @@ impl App {
             6 => s.catch_win_key,
             7 => s.catch_start_button,
             8 => s.tray_icon,
-            10 => winutil::admin_task(false),
-            _ => winutil::autostart_enabled() || winutil::admin_task(false),
+            _ => winutil::autostart_enabled(),
         }
     }
 
@@ -128,7 +127,6 @@ impl App {
         let th = self.th();
         winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
         let font = Field::new(String::new());
-        winutil::admin_task(true);
         let accent = Field::new(self.layout.theme.accent.clone());
         self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, focus: None });
         self.place_panel();
@@ -282,8 +280,12 @@ impl App {
             y += ROW;
         }
         if winutil::elevated() {
-            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Сейчас Best Start работает с правами администратора. Программы из меню запускаются без них, как из обычного «Пуска».".into()), None);
+            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Best Start работает с правами администратора, как Start11: меню открывается везде, и над играми. Программы из меню запускаются без этих прав, как из обычного «Пуска».".into()), None);
             y += 44.0;
+        } else {
+            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Best Start работает без прав администратора: над играми и окнами администратора меню может не открыться.".into()), None);
+            y += 44.0;
+            buttons(&mut v, &mut y, &self.gfx, vec![("Перезапустить с правами администратора".into(), false, Id::Elevate)]);
         }
         let mod_line = if hooks::mod_active() { "Мод Windhawk работает: «Пуск» перехватывается без мелькания" } else { "Мод Windhawk не найден: работает свой перехват (README)" };
         push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label(mod_line.into()), None);
@@ -693,24 +695,19 @@ impl App {
             Id::Place(k) => self.change(|a| a.layout.settings.place = [Place::Start, Place::Center, Place::Cursor][k]),
             Id::Margin(d) => self.change(|a| a.layout.settings.margin = step(a.layout.settings.margin, d, 4.0, 0.0, 200.0)),
             Id::Toggle(9) => {
-                if winutil::admin_task(false) {
-                    return self.toast("Best Start запускается при входе с правами администратора. Чтобы убрать автозапуск, выключите права администратора.");
-                }
                 if let Err(e) = winutil::set_autostart(!winutil::autostart_enabled()) {
                     self.toast(&format!("Автозапуск: {e}"));
                 }
             }
-            Id::Toggle(10) => {
-                let on = !winutil::admin_task(false);
-                match winutil::set_admin_mode(on) {
-                    // Перезапуск без прав уже запущен: закрываемся.
-                    Ok(true) => {
+            Id::Elevate => {
+                let _ = std::fs::remove_file(self.dir.join("no-admin"));
+                // Копия с правами стартует, когда эта закроется: «уже запущено» держит эта.
+                match winutil::restart_elevated() {
+                    Ok(()) => {
                         self.hide();
                         unsafe { PostQuitMessage(0) };
                     }
-                    Ok(false) if on => self.toast("Разрешите запуск в окне Windows: Best Start перезапустится с правами администратора"),
-                    Ok(false) => self.toast("Права администратора выключены"),
-                    Err(e) => self.toast(&format!("Не вышло: {e}")),
+                    Err(e) => self.toast(&e),
                 }
             }
             Id::Toggle(k) => self.change(|a| {

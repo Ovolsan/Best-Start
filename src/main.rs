@@ -24,6 +24,7 @@ use std::path::PathBuf;
 fn main() {
     let mut config = default_config();
     let mut edit = false;
+    let mut from_task = false;
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
         match a.to_string_lossy().as_ref() {
@@ -33,6 +34,12 @@ fn main() {
                 }
             }
             "--edit" => edit = true,
+            winutil::FROM_TASK => from_task = true,
+            // Запущено с правами после вопроса Windows: задача — для следующих запусков без вопросов.
+            winutil::REGISTER_TASK => {
+                winutil::register_task();
+                from_task = true;
+            }
             _ => {}
         }
     }
@@ -40,7 +47,7 @@ fn main() {
         app::fatal(&format!("Не удалось создать папку настроек {}:\n{e}", config.display()));
         return;
     }
-    if let Err(e) = app::run(config, edit) {
+    if let Err(e) = app::run(config, edit, from_task) {
         app::fatal(&format!("Не удалось запустить Best Start:\n{e}"));
     }
 }

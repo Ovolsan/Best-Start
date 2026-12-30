@@ -215,16 +215,48 @@ pub struct App {
     ignore_esc_until: Option<Instant>,
 }
 
-pub fn run(dir: PathBuf, edit: bool) -> windows::core::Result<()> {
+/// Уже запущено: повторный запуск открывает меню (можно закрепить программу на панели задач).
+unsafe fn already_running(edit: bool) -> windows::core::Result<Option<HANDLE>> {
     unsafe {
-        let _instance = CreateMutexW(None, false, w!("Local\\BestStart.Instance"))?;
+        let instance = CreateMutexW(None, false, w!("Local\\BestStart.Instance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Уже запущено: повторный запуск открывает меню (можно закрепить программу на панели задач).
+            let _ = CloseHandle(instance);
             if let Ok(main) = FindWindowW(MAIN_CLASS, None) {
                 let _ = AllowSetForegroundWindow(winutil::pid_of(main));
                 let _ = PostMessageW(Some(main), if edit { WM_APP_EDIT } else { WM_APP_SHOW }, WPARAM(0), LPARAM(0));
             }
-            return Ok(());
+            return Ok(None);
+        }
+        Ok(Some(instance))
+    }
+}
+
+pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<()> {
+    unsafe {
+        let Some(instance) = already_running(edit)? else { return Ok(()) };
+        // Как в Start11 — всегда с правами администратора: перезапуск через задачу планировщика.
+        // На время перезапуска «уже запущено» снимаем, чтобы копия с правами смогла стартовать.
+        let declined = dir.join("no-admin");
+        if !winutil::elevated() && !from_task {
+            let _ = CloseHandle(instance);
+            match winutil::relaunch_elevated(from_task, !declined.exists()) {
+                Ok(true) => {
+                    // Ждём, пока появится меню с правами; не появилось — работаем сами, без прав.
+                    for _ in 0..50 {
+                        if FindWindowW(MAIN_CLASS, None).is_ok() {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    let _ = std::fs::write(&declined, "Windows не дал прав администратора; Best Start работает без них.\n");
+                }
+            }
+            if already_running(edit)?.is_none() {
+                return Ok(());
+            }
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = EnableMouseInPointer(true);

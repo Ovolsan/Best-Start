@@ -49,6 +49,7 @@ Filename: "{app}\BestStart.exe"; Description: "Запустить Best Start"; F
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/im BestStart.exe /f"; Flags: runhidden; RunOnceId: "StopBestStart"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN ""Best Start"""; Flags: runhidden; RunOnceId: "DeleteBestStartTask"
 
 [Code]
 // Перед обновлением закрываем запущенную копию, иначе файл программы занят.

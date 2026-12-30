@@ -1,6 +1,7 @@
 //! Мелочи Windows: окна и процессы, передний план, панель задач, оформление окна, автозапуск, значок в трее.
 
 use crate::gfx::Bgra;
+use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -402,27 +403,56 @@ pub fn elevated() -> bool {
     })
 }
 
-/// Имя задачи планировщика, которая запускает Best Start с правами администратора при входе в Windows.
+/// Имя задачи планировщика, которая запускает Best Start с правами администратора без запроса.
 const TASK: &str = "Best Start";
 const NO_WINDOW: u32 = 0x0800_0000;
+/// Ключ, с которым программу запускает задача: второй раз права не просим (защита от зацикливания).
+pub const FROM_TASK: &str = "--from-task";
 
-/// Есть ли задача запуска с правами администратора (запоминается: проверка запускает schtasks).
-pub fn admin_task(refresh: bool) -> bool {
-    use std::os::windows::process::CommandExt;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(2);
-    if refresh || STATE.load(Ordering::Relaxed) == 2 {
-        let ok = std::process::Command::new("schtasks.exe").args(["/Query", "/TN", TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
-        STATE.store(ok as u8, Ordering::Relaxed);
+/// У пользователя есть права администратора, просто программа запущена без них (обычный UAC).
+fn can_elevate() -> bool {
+    unsafe {
+        use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType, TokenElevationTypeLimited};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut t = TOKEN_ELEVATION_TYPE::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevationType, Some(&mut t as *mut _ as *mut _), size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && t == TokenElevationTypeLimited
     }
-    STATE.load(Ordering::Relaxed) == 1
+}
+
+fn schtasks(args: &[&str]) -> Option<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks.exe").args(args).creation_flags(NO_WINDOW).output().ok()
+}
+
+/// Задача есть и запускает именно эту программу (архив могли перенести в другую папку).
+fn task_matches(exe: &std::path::Path) -> bool {
+    let Some(out) = schtasks(&["/Query", "/TN", TASK, "/XML"]) else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let b = &out.stdout;
+    let text = if b.len() > 1 && b.iter().skip(1).step_by(2).take(64).all(|&c| c == 0) {
+        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8_lossy(b).into_owned()
+    };
+    let text = text.to_lowercase();
+    text.contains(&xml_escape(&exe.display().to_string()).to_lowercase()) && text.contains(FROM_TASK)
 }
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Описание задачи: при входе этого пользователя, с наивысшими правами, без ограничения по времени
+/// Задача по требованию: этого пользователя, с наивысшими правами, без ограничения по времени
 /// и без остановки от батареи (у задач по умолчанию — 3 дня и «только от сети»).
 fn task_xml(exe: &std::path::Path) -> String {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
@@ -435,8 +465,7 @@ fn task_xml(exe: &std::path::Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Best Start с правами администратора при входе в Windows: меню открывается и над играми и программами, запущенными от имени администратора.</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <RegistrationInfo><Description>Best Start с правами администратора: меню открывается везде, и над играми и программами, запущенными от имени администратора. Запускается самим Best Start.</Description></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -451,69 +480,84 @@ fn task_xml(exe: &std::path::Path) -> String {
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>4</Priority>
   </Settings>
-  <Actions Context="Author"><Exec><Command>"{exe}"</Command><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command><Arguments>{from}</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
 </Task>
 "#,
         exe = xml_escape(&exe.display().to_string()),
         dir = xml_escape(&dir),
+        from = FROM_TASK,
     )
 }
 
-/// Команда в окне консоли с правами администратора (Windows один раз спросит разрешение).
-fn run_elevated_cmd(cmd: &str) -> Result<(), String> {
-    let params: Vec<u16> = format!("/c {cmd}").encode_utf16().chain(std::iter::once(0)).collect();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: w!("cmd.exe"),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut info).map_err(|e| e.message())?;
-        // Ждём, пока команда выполнится (при включении она закроет и этот экземпляр).
-        if !info.hProcess.is_invalid() {
-            let _ = windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 15_000);
-            let _ = CloseHandle(info.hProcess);
-        }
+/// Ключ, с которым программа запускается с правами после вопроса Windows: создать задачу и работать.
+pub const REGISTER_TASK: &str = "--register-task";
+
+/// Уже с правами: создать (или обновить) задачу планировщика для запуска без вопросов.
+pub fn register_task() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let path = std::env::temp_dir().join("BestStart-task.xml");
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in task_xml(&exe).encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
     }
-    Ok(())
+    if std::fs::write(&path, bytes).is_ok() {
+        let p = path.display().to_string();
+        let _ = schtasks(&["/Create", "/F", "/TN", TASK, "/XML", &p]);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
-/// Включить: задача в планировщике, обычный автозапуск убрать, Best Start перезапустить уже с правами.
-/// Выключить: задачу удалить, вернуть обычный автозапуск и перезапуститься без прав.
-/// Возвращает `true`, если Best Start сейчас перезапустится (и этот экземпляр надо закрыть).
-pub fn set_admin_mode(on: bool) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    if on {
-        let path = std::env::temp_dir().join("BestStart-task.xml");
-        let mut bytes = vec![0xFF, 0xFE];
-        for u in task_xml(&exe).encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-        let cmd = format!(
-            "schtasks /Create /F /TN \"{TASK}\" /XML \"{}\" && (reg delete \"HKCU\\{}\" /v \"Best Start\" /f >nul 2>&1 & taskkill /f /im BestStart.exe >nul 2>&1 & schtasks /Run /TN \"{TASK}\")",
-            path.display(),
-            r"Software\Microsoft\Windows\CurrentVersion\Run"
-        );
-        run_elevated_cmd(&cmd)?;
-        admin_task(true);
-        Ok(false)
-    } else {
-        run_elevated_cmd(&format!("schtasks /Delete /F /TN \"{TASK}\""))?;
-        set_autostart(true)?;
-        admin_task(true);
-        if elevated() {
-            // Перезапуск без прав: через Проводник, после того как этот экземпляр закроется.
-            let start = format!("/c timeout /t 2 /nobreak >nul & start \"\" \"{}\"", exe.display());
-            crate::shell::run_as_user("cmd.exe", &start, "", SW_HIDE.0)?;
-            return Ok(true);
-        }
-        Ok(false)
+/// Сама программа с правами администратора: Windows спросит разрешение от имени Best Start.
+fn run_self_elevated() -> Result<(), windows::core::Error> {
+    let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = REGISTER_TASK.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// Как в Start11: меню всегда работает с правами администратора, иначе Windows не даёт ему открываться
+/// над играми и окнами администратора. Без прав — перезапускаемся с ними через задачу планировщика
+/// (без запроса). Задачи ещё нет — Windows один раз спросит разрешение, и задача создаётся.
+/// `ask` — можно ли спросить (после отказа не спрашиваем при каждом запуске).
+/// `Ok(true)` — копия с правами уже запускается, эту надо закрыть. `Err(true)` — разрешение не дали.
+pub fn relaunch_elevated(from_task: bool, ask: bool) -> Result<bool, bool> {
+    if elevated() || from_task || !can_elevate() {
+        return Ok(false);
     }
+    let Ok(exe) = std::env::current_exe() else { return Ok(false) };
+    if task_matches(&exe) && schtasks(&["/Run", "/TN", TASK]).is_some_and(|o| o.status.success()) {
+        return Ok(true);
+    }
+    if !ask {
+        return Ok(false);
+    }
+    match run_self_elevated() {
+        Ok(()) => Ok(true),
+        // ERROR_CANCELLED — в окне Windows нажали «Нет».
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() => Err(true),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Перезапуск: новая копия стартует через секунду, когда эта закроется, и сама попросит права.
+pub fn restart_elevated() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new("cmd.exe")
+        .raw_arg(format!("/c timeout /t 1 /nobreak >nul & start \"\" \"{}\"", exe.display()))
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // --- Панель задач над полноэкранной игрой ---------------------------------------------------
