@@ -46,6 +46,7 @@ jobs:
           mkdir -p "dist/Best Start/windhawk-mod"
           cp "target/$TARGET/release/BestStart.exe" README.md "dist/Best Start/"
           cp windhawk-mod/best-start-hook.wh.cpp "dist/Best Start/windhawk-mod/"
+          cp -r assets/StartButtons "dist/Best Start/"
           cd dist && zip -r -q "BestStart-$TAG.zip" "Best Start"
 
       - name: Выпуск
@@ -58,7 +59,9 @@ jobs:
 
             - `BestStart-Setup-${{ env.TAG }}.exe` — установщик: ставит программу в одну папку (%LOCALAPPDATA%\Programs\Best Start), ярлык в меню, по желанию — автозапуск. Обновление — поверх, раскладка сохраняется.
             - `BestStart-${{ env.TAG }}.zip` — без установки: распакуйте, внутри папка «Best Start» с программой; настройки появятся в этой же папке.
-            - `best-start-hook.wh.cpp` — мод для Windhawk: кнопка «Пуск» мышью, пальцем и пером открывает Best Start без мелькания обычного «Пуска».
+            - `best-start-hook.wh.cpp` — мод для Windhawk, по желанию: касание обычной кнопки «Пуск» пером и пальцем сразу открывает Best Start. Со своей картинкой кнопки «Пуск» (Настройки → Windows и «Пуск») мод не нужен.
+
+            Интерфейс — на русском или английском (Настройки → Оформление → Язык).
 
             Best Start работает с правами администратора, как Start11: при первом запуске Windows один раз спросит разрешение. Программы из меню запускаются с обычными правами. Подробности — в README.
           files: |

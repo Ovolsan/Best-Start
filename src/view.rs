@@ -57,9 +57,9 @@ impl App {
             Kind::Shortcut { target, .. } => self.name_cached(target),
             Kind::Folder { path, .. } => self.name_cached(path),
             Kind::System { action } => action.name().to_string(),
-            Kind::Search => "Поиск".into(),
-            Kind::Group { .. } => "Группа".into(),
-            Kind::Text => "Надпись".into(),
+            Kind::Search => crate::lang::tr("Поиск").into(),
+            Kind::Group { .. } => crate::lang::tr("Группа").into(),
+            Kind::Text => crate::lang::tr("Надпись").into(),
             Kind::Apps { .. } => String::new(),
         }
     }
@@ -240,6 +240,15 @@ impl App {
         if self.opaque_bg() {
             p.fill(full, th.bg);
         }
+        // Своя картинка на фоне поля — над цветом фона, под ярлыками.
+        if !s.bg_image.is_empty() {
+            let (pw, ph) = ((s.width * self.scale).round() as u32, (s.height * self.scale).round() as u32);
+            let key = format!("img:bg:{}:{pw}x{ph}:{:?}", s.bg_image, s.bg_fit);
+            let (spec, dir, fit) = (s.bg_image.clone(), self.dir.clone(), s.bg_fit);
+            p.clip(full, |p| {
+                p.image(&key, full, fit, s.bg_image_opacity.clamp(0.05, 1.0), move || crate::images::load(&spec, &dir, pw, ph, fit));
+            });
+        }
         let overlay = self.overlay_rect();
 
         if self.edit {
@@ -260,7 +269,7 @@ impl App {
                 let bar = Rect { b: r.t + 32.0, ..r };
                 p.fill_round(Rect { r: bar.l + 32.0, ..bar }, self.radius(), th.panel);
                 p.glyph('\u{E72B}', Rect { r: bar.l + 32.0, ..bar }, 14.0, th.text);
-                p.text("Все приложения", Rect { l: bar.l + 42.0, ..bar }, &Text::new(15.0, th.text).bold(true));
+                p.text(crate::lang::tr("Все приложения"), Rect { l: bar.l + 42.0, ..bar }, &Text::new(15.0, th.text).bold(true));
             }
             self.paint_list(p, &th, ListSrc::Overlay);
         }
@@ -314,9 +323,9 @@ impl App {
             paint_field(p, &th, field, &inp.field, "", rad.min(8.0), true);
             p.text(&inp.hint, Rect { l: r.l + 14.0, r: r.r - 14.0, t: r.t + 78.0, b: ok.t - 4.0 }, &Text::new(11.0, th.muted).wrap(true));
             p.fill_round(ok, rad, th.accent);
-            p.text("Готово", ok, &Text::new(12.0, on_accent(&th)).center().bold(true));
+            p.text(crate::lang::tr("Готово"), ok, &Text::new(12.0, on_accent(&th)).center().bold(true));
             p.fill_round(cancel, rad, th.hover);
-            p.text("Отмена", cancel, &Text::new(12.0, th.text).center());
+            p.text(crate::lang::tr("Отмена"), cancel, &Text::new(12.0, th.text).center());
         }
     }
 
@@ -328,7 +337,7 @@ impl App {
         let g = Rect { r: r.l + r.h(), ..r };
         p.glyph('\u{E721}', g, 14.0, th.muted);
         let tr = Rect { l: g.r - 6.0, ..r };
-        let hint = if hint.is_empty() { "Начните вводить, чтобы найти программу" } else { hint };
+        let hint = if hint.is_empty() { crate::lang::tr("Начните вводить, чтобы найти программу") } else { hint };
         paint_field(p, th, tr, &self.search, hint, 0.0, !self.search.is_empty());
     }
 
@@ -405,9 +414,9 @@ impl App {
         }
         let done = self.done_rect();
         p.fill_round(done, self.radius(), th.accent);
-        p.text("Готово", done, &Text::new(12.0, on_accent(th)).center().bold(true));
+        p.text(crate::lang::tr("Готово"), done, &Text::new(12.0, on_accent(th)).center().bold(true));
         let hint = Rect { l: 24.0, r: done.l - 8.0, ..done };
-        p.text("Тащите ярлыки и синие ручки по краям · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена", hint, &Text::new(11.0, th.muted).h(Align::End));
+        p.text(crate::lang::tr("Тащите ярлыки и синие ручки по краям · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена"), hint, &Text::new(11.0, th.muted).h(Align::End));
     }
 
     pub(crate) fn done_rect(&self) -> Rect {
@@ -565,11 +574,11 @@ impl App {
             return;
         }
         if self.apps.is_empty() && self.search.trim().is_empty() {
-            p.text(if self.apps_loading { "Загружаю список программ…" } else { "Список программ пуст" }, geo.rect, &Text::new(12.0, th.muted).center());
+            p.text(if self.apps_loading { crate::lang::tr("Загружаю список программ…") } else { crate::lang::tr("Список программ пуст") }, geo.rect, &Text::new(12.0, th.muted).center());
             return;
         }
         if entries.is_empty() {
-            let msg = if self.layout.settings.run_from_search { "Ничего не нашлось. Enter — выполнить как команду" } else { "Ничего не нашлось" };
+            let msg = if self.layout.settings.run_from_search { crate::lang::tr("Ничего не нашлось. Enter — выполнить как команду") } else { crate::lang::tr("Ничего не нашлось") };
             p.text(msg, Rect { b: geo.rect.t + 40.0, ..geo.rect }, &Text::new(12.0, th.muted));
             return;
         }
@@ -677,6 +686,19 @@ fn field_shift(p_w: impl Fn(&str) -> f32, f: &Field, inner_w: f32) -> f32 {
 }
 
 /// Поле ввода: текст, курсор, выделение всего текста, подсказка в пустом поле.
+static CARET_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Курсор только что двигали или печатали: показать его сразу, без мигания.
+pub fn caret_reset() {
+    CARET_FROM.store(crate::winutil::now_ms() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Курсор виден в этой половине такта мигания (530 мс, как в Windows).
+pub fn caret_on() -> bool {
+    let t = crate::winutil::now_ms() as u64 - CARET_FROM.load(std::sync::atomic::Ordering::Relaxed).min(crate::winutil::now_ms() as u64);
+    (t / 530) % 2 == 0
+}
+
 pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radius: f32, focused: bool) {
     if radius > 0.0 {
         p.fill_round(r, radius, th.field);
@@ -686,7 +708,7 @@ pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radi
     let t = Text::new(FIELD_TEXT, th.text).full();
     if f.is_empty() {
         p.text(hint, inner, &Text::new(FIELD_TEXT, th.muted));
-        if focused {
+        if focused && caret_on() {
             p.line(inner.l, r.t + 8.0, inner.l, r.b - 8.0, th.accent, 1.0);
         }
         return;
@@ -699,7 +721,7 @@ pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radi
             p.fill(Rect { l: inner.l - shift, r: inner.l - shift + w, t: r.t + 6.0, b: r.b - 6.0 }, [th.accent[0], th.accent[1], th.accent[2], 0.35]);
         }
         p.text(&f.text, Rect { l: inner.l - shift, r: inner.r + 10_000.0, ..inner }, &t);
-        if focused {
+        if focused && caret_on() {
             let cx = inner.l - shift + gfx.text_width(f.before_caret(), &t) + 0.5;
             p.line(cx, r.t + 8.0, cx, r.b - 8.0, th.accent, 1.0);
         }

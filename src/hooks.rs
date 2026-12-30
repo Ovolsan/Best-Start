@@ -39,6 +39,10 @@ static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO: AtomicBool = AtomicBool::new(false);
 static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
 static START_RECTS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
+/// Над кнопкой «Пуск» лежит своя кнопка Best Start: щелчки по ней она ловит сама.
+pub static OVERLAY: AtomicBool = AtomicBool::new(false);
+/// Панели задач и их кнопки «Пуск» (для своей кнопки): окно панели и прямоугольник кнопки.
+pub static BARS: Mutex<Vec<(isize, RECT)>> = Mutex::new(Vec::new());
 
 /// Неназначенная клавиша: её нажатие между Win и отпусканием Win не даёт Windows открыть свой «Пуск».
 const MASK_VK: u16 = 0xE8;
@@ -170,7 +174,7 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         // Shift + щелчок по «Пуску» — обычный «Пуск» нарочно: запасной перехват его не закрывает.
                         ALLOW_STOCK_UNTIL.store(now_ms() + 1500, Ordering::Relaxed);
                     }
-                    if hit && !shift && !mod_active() {
+                    if hit && !shift && !mod_active() && !OVERLAY.load(Ordering::Relaxed) {
                         SWALLOW_UP.store(true, Ordering::Relaxed);
                         post(FROM_BUTTON);
                         return LRESULT(1);
@@ -260,5 +264,77 @@ pub fn refresh_start_rects() {
             *g = rects;
         }
         CoUninitialize();
+    });
+}
+
+/// Win+X — меню кнопки «Пуск» по правому щелчку (для своей кнопки).
+pub fn open_winx() {
+    unsafe {
+        let keys = [key_input(VK_LWIN.0, false), key_input(0x58, false), key_input(0x58, true), key_input(VK_LWIN.0, true)];
+        SendInput(&keys, size_of::<INPUT>() as i32);
+    }
+}
+
+fn taskbars() -> Vec<HWND> {
+    let mut bars = Vec::new();
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            bars.push(h);
+        }
+        let mut after = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
+            bars.push(h);
+            after = Some(h);
+        }
+    }
+    bars
+}
+
+/// Следит, где кнопки «Пуск» (на панели по центру кнопка сдвигается, когда открывают программы),
+/// пока включена своя кнопка. Каждые 300 мс шлёт меню `msg` — оно двигает свои кнопки следом.
+pub fn start_button_poller(main: HWND, msg: u32) {
+    let main = main.0 as isize;
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::*;
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uia: Option<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        let id = windows::Win32::System::Variant::VARIANT::from(BSTR::from("StartButton"));
+        let cond = uia.as_ref().and_then(|u| u.CreatePropertyCondition(UIA_AutomationIdPropertyId, &id).ok());
+        let mut cache: Vec<(isize, IUIAutomationElement)> = Vec::new();
+        loop {
+            if !OVERLAY.load(Ordering::Relaxed) {
+                cache.clear();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            let (Some(uia), Some(cond)) = (&uia, &cond) else { return };
+            let mut found = Vec::new();
+            for bar in taskbars() {
+                let key = bar.0 as isize;
+                let mut rect = None;
+                if let Some((_, el)) = cache.iter().find(|(b, _)| *b == key) {
+                    rect = el.CurrentBoundingRectangle().ok();
+                }
+                if rect.is_none_or(|r| r.right <= r.left) {
+                    cache.retain(|(b, _)| *b != key);
+                    if let Ok(btn) = uia.ElementFromHandle(bar).and_then(|el| el.FindFirst(TreeScope_Descendants, cond)) {
+                        rect = btn.CurrentBoundingRectangle().ok();
+                        cache.push((key, btn));
+                    }
+                }
+                if let Some(r) = rect.filter(|r| r.right > r.left && r.bottom > r.top) {
+                    found.push((key, r));
+                }
+            }
+            cache.retain(|(b, _)| found.iter().any(|(f, _)| f == b));
+            if let Ok(mut g) = START_RECTS.lock() {
+                *g = found.iter().map(|(_, r)| *r).collect();
+            }
+            if let Ok(mut g) = BARS.lock() {
+                *g = found;
+            }
+            let _ = PostMessageW(Some(HWND(main as *mut _)), msg, WPARAM(0), LPARAM(0));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     });
 }

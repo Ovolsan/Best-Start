@@ -44,6 +44,8 @@ const TIMER_APPS: usize = 3;
 const TIMER_DEACT: usize = 4;
 const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
+const TIMER_FLING: usize = 7;
+pub(crate) const TIMER_CARET: usize = 8;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
 /// Значок в трее: показать всегда (не переключать).
@@ -115,7 +117,11 @@ pub struct Press {
 
 /// Команды из окна настроек, которым нужно системное окно (выбор файла) или Проводник.
 pub enum PanelCmd {
-    Export,
+    StartButton,
+    Background,
+    StartFolder,
+    /// Сохранить в файл: только раскладку (страницы) или всё (раскладку, настройки, цвета).
+    Export(bool),
     Import,
     Folder,
 }
@@ -142,7 +148,7 @@ pub enum InputFor {
 enum Popup {
     Menu { pt: POINT, items: Vec<M>, ctx: Ctx },
     Pick { what: PickFor },
-    Export,
+    Export(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +166,10 @@ enum PickFor {
     Folder(f32, f32),
     Image(usize),
     Import,
+    /// Картинка кнопки «Пуск».
+    StartButton,
+    /// Картинка на фоне поля.
+    Background,
 }
 
 pub struct App {
@@ -213,6 +223,13 @@ pub struct App {
     reclaimed: Vec<isize>,
     /// После замены открывшегося обычного «Пуска» наш же Esc не должен закрыть меню.
     ignore_esc_until: Option<Instant>,
+    /// Прокрутка списка по инерции после свайпа: какой список, скорость, время прошлого кадра.
+    fling: Option<(ListSrc, crate::geom::Fling, f64)>,
+    fling_track: crate::geom::Fling,
+    /// Своя кнопка «Пуск» на каждой панели задач.
+    pub(crate) start_btns: Vec<crate::startbtn::Btn>,
+    pub(crate) start_img: Option<(String, crate::gfx::Bgra)>,
+    pub(crate) start_poller: bool,
 }
 
 /// Уже запущено: повторный запуск открывает меню (можно закрепить программу на панели задач).
@@ -251,7 +268,7 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
                 }
                 Ok(false) => {}
                 Err(_) => {
-                    let _ = std::fs::write(&declined, "Windows не дал прав администратора; Best Start работает без них.\n");
+                    let _ = std::fs::write(&declined, crate::lang::tr("Windows не дал прав администратора; Best Start работает без них.\n"));
                 }
             }
             if already_running(edit)?.is_none() {
@@ -284,7 +301,8 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         }
         let wc4 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::wnd_proc), lpszClassName: crate::picker::CLASS, ..wc };
         let wc5 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::drop_proc), lpszClassName: crate::picker::DROP_CLASS, hCursor: LoadCursorW(None, IDC_CROSS)?, ..wc };
-        if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 {
+        let wc6 = WNDCLASSEXW { lpfnWndProc: Some(crate::startbtn::wnd_proc), lpszClassName: crate::startbtn::CLASS, ..wc };
+        if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 || RegisterClassExW(&wc6) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
@@ -376,12 +394,17 @@ impl App {
             raised_bars: Vec::new(),
             reclaimed: Vec::new(),
             ignore_esc_until: None,
+            fling: None,
+            fling_track: Default::default(),
+            start_btns: Vec::new(),
+            start_img: None,
+            start_poller: false,
         };
         if !config::layout_path(&app.dir).exists() {
             app.save();
         }
         if let Some(e) = err {
-            app.notify(&format!("Файл раскладки испорчен, открыта раскладка по умолчанию. Копия — layout.broken.toml.\n{e}"));
+            app.notify(&crate::lang::trf("Файл раскладки испорчен, открыта раскладка по умолчанию. Копия — layout.broken.toml.\n{}", &[&e]));
         }
         Ok(app)
     }
@@ -395,9 +418,12 @@ impl App {
     }
 
     pub(crate) fn apply_settings(&mut self) {
+        crate::lang::set(&self.layout.settings.lang);
+        self.start_buttons_update();
         let s = &self.layout.settings;
-        hooks::CATCH_WIN.store(s.catch_win_key, Ordering::Relaxed);
-        hooks::CATCH_BUTTON.store(s.catch_start_button, Ordering::Relaxed);
+        // Клавиша Win и кнопка «Пуск» открывают это меню всегда: это замена «Пуска», а не дополнение.
+        hooks::CATCH_WIN.store(true, Ordering::Relaxed);
+        hooks::CATCH_BUTTON.store(true, Ordering::Relaxed);
         self.gfx.set_font(&s.font);
         let want_tray = s.tray_icon;
         if want_tray && self.tray.is_none() {
@@ -464,6 +490,41 @@ impl App {
     }
 
     /// Отпустить текущее нажатие: раскладка меняется, и номера ярлыков в нём устарели.
+    pub(crate) fn stop_fling(&mut self) {
+        self.fling_track.stop();
+        if self.fling.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FLING);
+            }
+        }
+    }
+
+    fn fling_tick(&mut self) {
+        let Some((src, mut f, t0)) = self.fling.take() else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FLING);
+            }
+            return;
+        };
+        let t = winutil::now_ms();
+        let d = f.step((t - t0) as f32);
+        let cur = self.scroll.get(&src).copied().unwrap_or(0.0);
+        self.scroll.insert(src, (cur + d).max(0.0));
+        let mut at_end = cur + d <= 0.0;
+        if let Some((geo, _)) = self.list_geo(src) {
+            at_end |= geo.scroll >= geo.max_scroll() && d > 0.0;
+            self.scroll.insert(src, geo.scroll);
+        }
+        if f.active() && !at_end && self.visible {
+            self.fling = Some((src, f, t));
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FLING);
+            }
+        }
+        self.render();
+    }
+
     fn cancel_press(&mut self) {
         if self.press.take().is_some() {
             unsafe {
@@ -575,7 +636,10 @@ impl App {
         winutil::force_foreground(self.hwnd);
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
+            // Мигающий курсор в полях ввода.
+            let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
+        self.start_buttons_repaint();
         if self.apps_time.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
             self.load_apps();
         }
@@ -603,7 +667,10 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD);
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
         }
+        self.stop_fling();
+        self.start_buttons_repaint();
         if self.state.page != self.page {
             self.state.page = self.page;
             config::save_state(&self.dir, &self.state);
@@ -702,7 +769,7 @@ impl App {
 
     fn save(&mut self) {
         if let Err(e) = config::save(&self.dir, &self.layout) {
-            self.notify(&format!("Не удалось сохранить раскладку: {e}"));
+            self.notify(&crate::lang::trf("Не удалось сохранить раскладку: {}", &[&e]));
         }
     }
 
@@ -844,6 +911,7 @@ impl App {
     }
 
     fn down(&mut self, id: u32, flags: u32, x: f32, y: f32) {
+        self.stop_fling();
         let mut kind = 0i32;
         unsafe {
             let mut t = windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE::default();
@@ -1059,6 +1127,11 @@ impl App {
                 let ny = grid_snap(self, oy + dy).clamp(0.0, (s_h - h).max(0.0));
                 let (mx, my) = (nx - ox, ny - oy);
                 let list = list.clone();
+                // Ярлыки не наезжают друг на друга, а упираются (рамки групп не считаются).
+                let items = self.items();
+                let moving: Vec<Rect> = list.iter().filter_map(|&(j, x0, y0)| items.get(j).filter(|it| !it.is_group()).map(|it| Rect::xywh(x0, y0, it.w, it.h))).collect();
+                let others: Vec<Rect> = items.iter().enumerate().filter(|(j, it)| !it.is_group() && !list.iter().any(|m| m.0 == *j)).map(|(_, it)| Rect::xywh(it.x, it.y, it.w, it.h)).collect();
+                let (mx, my) = crate::geom::slide(&moving, &others, mx, my);
                 for (j, x0, y0) in list {
                     if let Some(it) = self.items_mut().get_mut(j) {
                         it.x = x0 + mx;
@@ -1070,11 +1143,18 @@ impl App {
                 let (w0, h0) = (*w0, *h0);
                 if let Some(i) = self.press.as_ref().unwrap().item.filter(|&i| i < self.items().len()) {
                     let (ix, iy) = (self.items()[i].x, self.items()[i].y);
-                    let nw = (grid_snap(self, ix + w0 + dx) - ix).max(16.0);
-                    let nh = (grid_snap(self, iy + h0 + dy) - iy).max(16.0);
+                    let nw = (grid_snap(self, ix + w0 + dx) - ix).max(16.0).min(s_w - ix);
+                    let nh = (grid_snap(self, iy + h0 + dy) - iy).max(16.0).min(s_h - iy);
+                    let items = self.items();
+                    let (nw, nh) = if items[i].is_group() {
+                        (nw, nh)
+                    } else {
+                        let others: Vec<Rect> = items.iter().enumerate().filter(|(j, it)| *j != i && !it.is_group()).map(|(_, it)| Rect::xywh(it.x, it.y, it.w, it.h)).collect();
+                        crate::geom::slide_size(Rect::xywh(ix, iy, items[i].w, items[i].h), &others, nw, nh)
+                    };
                     let it = &mut self.items_mut()[i];
-                    it.w = nw.min(s_w - it.x);
-                    it.h = nh.min(s_h - it.y);
+                    it.w = nw;
+                    it.h = nh;
                 }
             }
             Drag::Label(lx, ly) => {
@@ -1138,6 +1218,7 @@ impl App {
                 if let Some((geo, _)) = self.list_geo(src) {
                     self.scroll.insert(src, geo.scroll);
                 }
+                self.fling_track.track(winutil::now_ms(), s0 - d);
             }
             Drag::Pin { x: px, y: py, .. } => {
                 *px = x;
@@ -1180,6 +1261,15 @@ impl App {
             return;
         }
         match press.drag {
+            Drag::Scroll(src, _) => {
+                // Быстрый свайп — список листается дальше сам и плавно останавливается.
+                let t = winutil::now_ms();
+                let mut f = std::mem::take(&mut self.fling_track);
+                if f.release(t) != 0.0 {
+                    self.fling = Some((src, f, t));
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_FLING, 15, None) };
+                }
+            }
             Drag::Pin { app, .. } => {
                 // Отпустили программу вне списка — закрепляем её на поле в этом месте.
                 if self.list_at(x, y).is_none() && self.overlay_rect().is_none_or(|r| !r.contains(x, y)) {
@@ -1266,7 +1356,7 @@ impl App {
             }
             Err(e) => {
                 self.close_hint = None;
-                self.toast(&format!("Не удалось открыть: {e}"))
+                self.toast(&crate::lang::trf("Не удалось открыть: {}", &[&e]))
             }
         }
     }
@@ -1394,7 +1484,7 @@ impl App {
         let y = self.snap(y.clamp(0.0, (s.height - 80.0).max(0.0)));
         self.items_mut().push(Item::new(Kind::Shortcut { target, args: String::new(), workdir: String::new(), admin: false }, x, y, 80.0, 80.0));
         self.save();
-        self.toast("Закреплено на поле. Правый щелчок — изменить");
+        self.toast(crate::lang::tr("Закреплено на поле. Правый щелчок — изменить"));
     }
 
     /// Свободное место для нового ярлыка: сверху вниз, слева направо.
@@ -1419,7 +1509,24 @@ impl App {
 
     // --- Клавиатура -----------------------------------------------------------------------
 
+    /// Курсор в полях ввода мигает: перерисовываем окна, где сейчас набирают текст.
+    fn caret_tick(&mut self) {
+        if !self.visible {
+            return;
+        }
+        if self.input.is_some() || !self.search.is_empty() {
+            self.render();
+        }
+        if self.panel.as_ref().is_some_and(|p| p.has_focus()) {
+            self.render_panel();
+        }
+        if self.picker.as_ref().is_some_and(|p| p.hex_focus) {
+            self.render_picker();
+        }
+    }
+
     fn key(&mut self, vk: u16) -> bool {
+        crate::view::caret_reset();
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         if let Some(inp) = &mut self.input {
             match VIRTUAL_KEY(vk) {
@@ -1509,6 +1616,7 @@ impl App {
     }
 
     fn char(&mut self, c: char) {
+        crate::view::caret_reset();
         if c.is_control() {
             return;
         }
@@ -1603,7 +1711,7 @@ impl App {
                     self.layout.settings.height = h.clamp(200.0, 3000.0);
                 } else {
                     self.undo.pop();
-                    return self.toast("Размер пишется так: 720×640");
+                    return self.toast(crate::lang::tr("Размер пишется так: 720×640"));
                 }
             }
             InputFor::Accent => {
@@ -1611,7 +1719,7 @@ impl App {
                     self.layout.theme.accent = text;
                 } else {
                     self.undo.pop();
-                    return self.toast("Цвет пишется так: #5aa9ff");
+                    return self.toast(crate::lang::tr("Цвет пишется так: #5aa9ff"));
                 }
             }
             InputFor::Font => {
@@ -1627,7 +1735,7 @@ impl App {
                 Ok(v) if (6.0..=72.0).contains(&v) => self.layout.settings.label_size = v,
                 _ => {
                     self.undo.pop();
-                    return self.toast("Размер — число от 6 до 72");
+                    return self.toast(crate::lang::tr("Размер — число от 6 до 72"));
                 }
             },
         }
@@ -1654,11 +1762,11 @@ impl App {
                 if let Some(Entry::App(a)) = geo.entry_at(x, y).and_then(|e| entries.get(e)) {
                     let has_loc = self.apps[*a].location.is_some();
                     let items = vec![
-                        M::cmd(C_OPEN, "Открыть"),
-                        M::cmd(C_ADMIN, "Запустить от имени администратора"),
-                        M::off(C_LOCATION, "Открыть расположение файла", has_loc),
+                        M::cmd(C_OPEN, crate::lang::tr("Открыть")),
+                        M::cmd(C_ADMIN, crate::lang::tr("Запустить от имени администратора")),
+                        M::off(C_LOCATION, crate::lang::tr("Открыть расположение файла"), has_loc),
                         M::Sep,
-                        M::cmd(C_PIN, "Закрепить на поле"),
+                        M::cmd(C_PIN, crate::lang::tr("Закрепить на поле")),
                     ];
                     let _ = src;
                     return self.popup(Popup::Menu { pt, items, ctx: Ctx::App(*a) });
@@ -1688,55 +1796,55 @@ impl App {
         let mut v = Vec::new();
         match &it.kind {
             Kind::Shortcut { admin, .. } => {
-                v.push(M::cmd(C_OPEN, "Открыть"));
-                v.push(M::cmd(C_ADMIN, "Запустить от имени администратора"));
-                v.push(M::cmd(C_LOCATION, "Открыть расположение файла"));
+                v.push(M::cmd(C_OPEN, crate::lang::tr("Открыть")));
+                v.push(M::cmd(C_ADMIN, crate::lang::tr("Запустить от имени администратора")));
+                v.push(M::cmd(C_LOCATION, crate::lang::tr("Открыть расположение файла")));
                 if self.edit {
                     v.push(M::Sep);
-                    v.push(M::cmd(C_TARGET, "Путь или объект…"));
-                    v.push(M::cmd(C_ARGS, "Параметры запуска…"));
-                    v.push(M::check(C_ADMIN_TOGGLE, "Всегда от имени администратора", *admin));
+                    v.push(M::cmd(C_TARGET, crate::lang::tr("Путь или объект…")));
+                    v.push(M::cmd(C_ARGS, crate::lang::tr("Параметры запуска…")));
+                    v.push(M::check(C_ADMIN_TOGGLE, crate::lang::tr("Всегда от имени администратора"), *admin));
                 }
             }
             Kind::Folder { open, .. } => {
-                v.push(M::cmd(C_OPEN, "Открыть как меню"));
-                v.push(M::cmd(C_OPEN_EXPLORER, "Открыть в Проводнике"));
+                v.push(M::cmd(C_OPEN, crate::lang::tr("Открыть как меню")));
+                v.push(M::cmd(C_OPEN_EXPLORER, crate::lang::tr("Открыть в Проводнике")));
                 if self.edit {
                     v.push(M::Sep);
-                    v.push(M::cmd(C_TARGET, "Путь к папке…"));
-                    v.push(M::check(C_FOLDER_MODE, "По щелчку открывать в Проводнике", *open == FolderOpen::Explorer));
+                    v.push(M::cmd(C_TARGET, crate::lang::tr("Путь к папке…")));
+                    v.push(M::check(C_FOLDER_MODE, crate::lang::tr("По щелчку открывать в Проводнике"), *open == FolderOpen::Explorer));
                 }
             }
-            Kind::System { .. } => v.push(M::cmd(C_OPEN, "Открыть")),
+            Kind::System { .. } => v.push(M::cmd(C_OPEN, crate::lang::tr("Открыть"))),
             Kind::Apps { flow, letters, col_w, row_h } if self.edit => {
                 v.push(M::sub(
-                    "Список программ",
+                    crate::lang::tr("Список программ"),
                     vec![
-                        M::check(C_FLOW_COLS, "По столбцам (как в газете)", *flow == Flow::Columns),
-                        M::check(C_FLOW_ROWS, "По строкам", *flow == Flow::Rows),
+                        M::check(C_FLOW_COLS, crate::lang::tr("По столбцам (как в газете)"), *flow == Flow::Columns),
+                        M::check(C_FLOW_ROWS, crate::lang::tr("По строкам"), *flow == Flow::Rows),
                         M::Sep,
-                        M::check(C_LETTERS, "Буквы-разделители", *letters),
+                        M::check(C_LETTERS, crate::lang::tr("Буквы-разделители"), *letters),
                         M::Sep,
-                        M::sub("Ширина столбца", COL_W.iter().enumerate().map(|(k, w)| M::check(C_COLW + k as u32, format!("{w}"), (*col_w - w).abs() < 0.5)).collect()),
-                        M::sub("Высота строки", ROW_H.iter().enumerate().map(|(k, h)| M::check(C_ROWH + k as u32, format!("{h}"), (*row_h - h).abs() < 0.5)).collect()),
+                        M::sub(crate::lang::tr("Ширина столбца"), COL_W.iter().enumerate().map(|(k, w)| M::check(C_COLW + k as u32, format!("{w}"), (*col_w - w).abs() < 0.5)).collect()),
+                        M::sub(crate::lang::tr("Высота строки"), ROW_H.iter().enumerate().map(|(k, h)| M::check(C_ROWH + k as u32, format!("{h}"), (*row_h - h).abs() < 0.5)).collect()),
                     ],
                 ));
             }
             Kind::Group { move_contents } if self.edit => {
-                v.push(M::check(C_GROUP_MOVE, "Двигать вместе с содержимым", *move_contents));
-                v.push(M::cmd(C_GROUP_ARRANGE, "Упорядочить содержимое"));
+                v.push(M::check(C_GROUP_MOVE, crate::lang::tr("Двигать вместе с содержимым"), *move_contents));
+                v.push(M::cmd(C_GROUP_ARRANGE, crate::lang::tr("Упорядочить содержимое")));
             }
             _ => {}
         }
         // Закрывать ли меню после запуска: у ярлыка, у списка программ и у группы (для всего внутри).
         if matches!(it.kind, Kind::Shortcut { .. } | Kind::Folder { .. } | Kind::System { .. } | Kind::Apps { .. } | Kind::Group { .. }) {
-            let what = if it.is_group() { "Как в настройках (для всего в группе)" } else { "Как у группы или в настройках" };
+            let what = if it.is_group() { crate::lang::tr("Как в настройках (для всего в группе)") } else { crate::lang::tr("Как у группы или в настройках") };
             v.push(M::sub(
-                "После запуска",
+                crate::lang::tr("После запуска"),
                 vec![
                     M::check(C_CLOSE_RULE, what, it.close.is_none()),
-                    M::check(C_CLOSE_RULE + 1, "Закрывать меню", it.close == Some(true)),
-                    M::check(C_CLOSE_RULE + 2, "Не закрывать меню", it.close == Some(false)),
+                    M::check(C_CLOSE_RULE + 1, crate::lang::tr("Закрывать меню"), it.close == Some(true)),
+                    M::check(C_CLOSE_RULE + 2, crate::lang::tr("Не закрывать меню"), it.close == Some(false)),
                 ],
             ));
         }
@@ -1744,8 +1852,8 @@ impl App {
             if !v.is_empty() {
                 v.push(M::Sep);
             }
-            v.push(M::cmd(C_EDIT_TOGGLE, "Изменить раскладку"));
-            v.push(M::cmd(C_DELETE, "Убрать с поля"));
+            v.push(M::cmd(C_EDIT_TOGGLE, crate::lang::tr("Изменить раскладку")));
+            v.push(M::cmd(C_DELETE, crate::lang::tr("Убрать с поля")));
             return v;
         }
         if !v.is_empty() {
@@ -1753,98 +1861,96 @@ impl App {
         }
         let labeled = !matches!(it.kind, Kind::Apps { .. } | Kind::Search);
         if labeled {
-            v.push(M::cmd(C_RENAME, "Переименовать…\tF2"));
+            v.push(M::cmd(C_RENAME, crate::lang::tr("Переименовать…\tF2")));
             let pos = [
-                ("Снизу", LabelPos::Below),
-                ("Сверху", LabelPos::Above),
-                ("Справа", LabelPos::Right),
-                ("Слева", LabelPos::Left),
-                ("На картинке", LabelPos::Inside),
-                ("Скрыть", LabelPos::Hidden),
+                (crate::lang::tr("Снизу"), LabelPos::Below),
+                (crate::lang::tr("Сверху"), LabelPos::Above),
+                (crate::lang::tr("Справа"), LabelPos::Right),
+                (crate::lang::tr("Слева"), LabelPos::Left),
+                (crate::lang::tr("На картинке"), LabelPos::Inside),
+                (crate::lang::tr("Скрыть"), LabelPos::Hidden),
             ];
             let mut label: Vec<M> = pos.iter().enumerate().map(|(k, (n, p))| M::check(C_LABEL_POS + k as u32, *n, it.label_pos == *p)).collect();
             label.push(M::Sep);
             let cur = if it.label_size > 0.0 { it.label_size } else { 0.0 };
-            let mut sizes = vec![M::check(C_LABEL_SIZE, "Как в настройках", cur == 0.0)];
+            let mut sizes = vec![M::check(C_LABEL_SIZE, crate::lang::tr("Как в настройках"), cur == 0.0)];
             sizes.extend(LABEL_SIZES.iter().enumerate().map(|(k, s)| M::check(C_LABEL_SIZE + 1 + k as u32, format!("{s}"), (cur - s).abs() < 0.1)));
-            label.push(M::sub("Размер", sizes));
-            label.push(M::check(C_LABEL_BOLD, "Жирная", it.label_bold));
-            label.push(M::off(C_LABEL_RESET, "Вернуть на место", it.label_dx != 0.0 || it.label_dy != 0.0));
-            v.push(M::sub("Подпись", label));
+            label.push(M::sub(crate::lang::tr("Размер"), sizes));
+            label.push(M::check(C_LABEL_BOLD, crate::lang::tr("Жирная"), it.label_bold));
+            label.push(M::off(C_LABEL_RESET, crate::lang::tr("Вернуть на место"), it.label_dx != 0.0 || it.label_dy != 0.0));
+            v.push(M::sub(crate::lang::tr("Подпись"), label));
         }
         if !matches!(it.kind, Kind::Apps { .. } | Kind::Search | Kind::Group { .. } | Kind::Text) {
-            let fits = [("Вписать", Fit::Contain), ("Заполнить", Fit::Cover), ("Растянуть", Fit::Stretch)];
-            let mut pic = vec![M::cmd(C_IMG_PICK, "Выбрать картинку…"), M::off(C_IMG_RESET, "Своя картинка: убрать", !it.image.is_empty()), M::Sep];
+            let fits = [(crate::lang::tr("Вписать"), Fit::Contain), (crate::lang::tr("Заполнить"), Fit::Cover), (crate::lang::tr("Растянуть"), Fit::Stretch)];
+            let mut pic = vec![M::cmd(C_IMG_PICK, crate::lang::tr("Выбрать картинку…")), M::off(C_IMG_RESET, crate::lang::tr("Своя картинка: убрать"), !it.image.is_empty()), M::Sep];
             pic.extend(fits.iter().enumerate().map(|(k, (n, f))| M::check(C_FIT + k as u32, *n, it.fit == *f)));
             pic.push(M::Sep);
             pic.push(M::sub(
-                "Размер значка",
+                crate::lang::tr("Размер значка"),
                 ICON_SCALES.iter().enumerate().map(|(k, s)| M::check(C_ICON_SCALE + k as u32, format!("{}%", (s * 100.0).round()), (it.icon_scale - s).abs() < 0.01)).collect(),
             ));
-            v.push(M::sub("Картинка", pic));
+            v.push(M::sub(crate::lang::tr("Картинка"), pic));
         }
-        v.push(M::sub("Фон", vec![M::cmd(C_COLOR, "Цвет…"), M::off(C_COLOR_NONE, "Без фона", !it.color.is_empty())]));
+        v.push(M::sub(crate::lang::tr("Фон"), vec![M::cmd(C_COLOR, crate::lang::tr("Цвет…")), M::off(C_COLOR_NONE, crate::lang::tr("Без фона"), !it.color.is_empty())]));
         v.push(M::Sep);
-        v.push(M::cmd(C_FRONT, "Поверх остальных"));
-        v.push(M::cmd(C_BACK, "Под остальными"));
-        v.push(M::cmd(C_DUP, "Копия"));
-        v.push(M::cmd(C_DELETE, "Удалить\tDel"));
+        v.push(M::cmd(C_FRONT, crate::lang::tr("Поверх остальных")));
+        v.push(M::cmd(C_BACK, crate::lang::tr("Под остальными")));
+        v.push(M::cmd(C_DUP, crate::lang::tr("Копия")));
+        v.push(M::cmd(C_DELETE, crate::lang::tr("Удалить\tDel")));
         v
     }
 
     fn empty_menu(&self) -> Vec<M> {
-        let special: Vec<M> = shell::SPECIAL.iter().enumerate().map(|(k, (n, _))| M::cmd(C_ADD_SPECIAL + k as u32, *n)).collect();
+        let special: Vec<M> = shell::SPECIAL.iter().enumerate().map(|(k, (n, _))| M::cmd(C_ADD_SPECIAL + k as u32, crate::lang::tr(n))).collect();
         let sys: Vec<M> = Sys::ALL.iter().enumerate().map(|(k, s)| M::cmd(C_ADD_SYS + k as u32, s.name())).collect();
         let add = vec![
-            M::cmd(C_ADD_SHORTCUT, "Ярлык: программа или файл…"),
-            M::cmd(C_ADD_FOLDER, "Папку как меню…"),
-            M::sub("Особую папку", special),
-            M::sub("Кнопку", sys),
+            M::cmd(C_ADD_SHORTCUT, crate::lang::tr("Ярлык: программа или файл…")),
+            M::cmd(C_ADD_FOLDER, crate::lang::tr("Папку как меню…")),
+            M::sub(crate::lang::tr("Особую папку"), special),
+            M::sub(crate::lang::tr("Кнопку"), sys),
             M::Sep,
-            M::cmd(C_ADD_APPS, "Список программ"),
-            M::cmd(C_ADD_SEARCH, "Поле поиска"),
-            M::cmd(C_ADD_GROUP, "Группу (рамку)"),
-            M::cmd(C_ADD_TEXT, "Надпись"),
+            M::cmd(C_ADD_APPS, crate::lang::tr("Список программ")),
+            M::cmd(C_ADD_SEARCH, crate::lang::tr("Поле поиска")),
+            M::cmd(C_ADD_GROUP, crate::lang::tr("Группу (рамку)")),
+            M::cmd(C_ADD_TEXT, crate::lang::tr("Надпись")),
         ];
         let mut pages: Vec<M> = self.layout.pages.iter().enumerate().take(20).map(|(k, p)| {
-            let name = if p.name.is_empty() { format!("Страница {}", k + 1) } else { p.name.clone() };
+            let name = if p.name.is_empty() { crate::lang::trf("Страница {}", &[&(k + 1)]) } else { crate::lang::tr_dyn(&p.name) };
             M::check(C_PAGE_GO + k as u32, name, k == self.page)
         }).collect();
         pages.push(M::Sep);
-        pages.push(M::cmd(C_PAGE_ADD, "Добавить страницу"));
-        pages.push(M::cmd(C_PAGE_RENAME, "Переименовать эту…"));
-        pages.push(M::off(C_PAGE_DEL, "Удалить эту", self.layout.pages.len() > 1));
+        pages.push(M::cmd(C_PAGE_ADD, crate::lang::tr("Добавить страницу")));
+        pages.push(M::cmd(C_PAGE_RENAME, crate::lang::tr("Переименовать эту…")));
+        pages.push(M::off(C_PAGE_DEL, crate::lang::tr("Удалить эту"), self.layout.pages.len() > 1));
         let mut v = Vec::new();
-        v.push(M::sub("Добавить", add));
+        v.push(M::sub(crate::lang::tr("Добавить"), add));
         v.push(M::Sep);
-        v.push(M::check(C_EDIT_TOGGLE, "Изменить раскладку\tCtrl+E", self.edit));
+        v.push(M::check(C_EDIT_TOGGLE, crate::lang::tr("Изменить раскладку\tCtrl+E"), self.edit));
         if self.edit {
-            v.push(M::off(C_UNDO, "Отменить\tCtrl+Z", !self.undo.is_empty()));
-            v.push(M::cmd(C_MENU_SIZE, "Размер меню…"));
+            v.push(M::off(C_UNDO, crate::lang::tr("Отменить\tCtrl+Z"), !self.undo.is_empty()));
+            v.push(M::cmd(C_MENU_SIZE, crate::lang::tr("Размер меню…")));
         }
-        v.push(M::sub("Страницы", pages));
-        v.push(M::cmd(C_SETTINGS, "Настройки…"));
+        v.push(M::sub(crate::lang::tr("Страницы"), pages));
+        v.push(M::cmd(C_SETTINGS, crate::lang::tr("Настройки…")));
         v.push(M::Sep);
-        v.push(M::cmd(C_EXPORT, "Сохранить раскладку в файл…"));
-        v.push(M::cmd(C_IMPORT, "Загрузить раскладку из файла…"));
-        v.push(M::cmd(C_FOLDER_CFG, "Открыть папку настроек"));
-        v.push(M::cmd(C_WINSTART, "Открыть «Пуск» Windows"));
+        v.push(M::cmd(C_FOLDER_CFG, crate::lang::tr("Открыть папку настроек")));
+        v.push(M::cmd(C_WINSTART, crate::lang::tr("Открыть «Пуск» Windows")));
         v.push(M::Sep);
-        v.push(M::cmd(C_QUIT, "Выход из Best Start"));
+        v.push(M::cmd(C_QUIT, crate::lang::tr("Выход из Best Start")));
         v
     }
 
     fn tray_menu(&mut self) {
         let items = vec![
-            M::cmd(C_SHOW, "Открыть меню"),
-            M::cmd(C_EDIT_TOGGLE, "Изменить раскладку"),
-            M::cmd(C_SETTINGS, "Настройки…"),
+            M::cmd(C_SHOW, crate::lang::tr("Открыть меню")),
+            M::cmd(C_EDIT_TOGGLE, crate::lang::tr("Изменить раскладку")),
+            M::cmd(C_SETTINGS, crate::lang::tr("Настройки…")),
             M::Sep,
-            M::check(C_AUTOSTART, "Запускать вместе с Windows", winutil::autostart_enabled()),
-            M::cmd(C_FOLDER_CFG, "Открыть папку настроек"),
-            M::cmd(C_WINSTART, "Открыть «Пуск» Windows"),
+            M::check(C_AUTOSTART, crate::lang::tr("Запускать вместе с Windows"), winutil::autostart_enabled()),
+            M::cmd(C_FOLDER_CFG, crate::lang::tr("Открыть папку настроек")),
+            M::cmd(C_WINSTART, crate::lang::tr("Открыть «Пуск» Windows")),
             M::Sep,
-            M::cmd(C_QUIT, "Выход"),
+            M::cmd(C_QUIT, crate::lang::tr("Выход")),
         ];
         self.popup(Popup::Menu { pt: winutil::cursor(), items, ctx: Ctx::Tray });
     }
@@ -1910,7 +2016,7 @@ impl App {
                         shell::open_location(&l);
                         self.hide();
                     }
-                    None => self.toast("У этой программы нет файла ярлыка"),
+                    None => self.toast(crate::lang::tr("У этой программы нет файла ярлыка")),
                 }
                 return;
             }
@@ -1956,20 +2062,18 @@ impl App {
             }
             C_AUTOSTART => {
                 if let Err(e) = winutil::set_autostart(!winutil::autostart_enabled()) {
-                    self.notify(&format!("Автозапуск: {e}"));
+                    self.notify(&crate::lang::trf("Автозапуск: {}", &[&e]));
                 }
                 return;
             }
             C_MOD_INFO => {
                 let msg = if hooks::mod_active() {
-                    "Мод Windhawk перехватывает «Пуск» в Проводнике: клавиша Win, мышь, палец и перо открывают это меню без мелькания."
+                    crate::lang::tr("Мод Windhawk перехватывает «Пуск» в Проводнике: клавиша Win, мышь, палец и перо открывают это меню без мелькания.")
                 } else {
-                    "Мод не найден. Установите Windhawk и мод из папки windhawk-mod (см. README): так перо и палец будут открывать это меню без мелькания обычного «Пуска»."
+                    crate::lang::tr("Мод не найден. Установите Windhawk и мод из папки windhawk-mod (см. README): так перо и палец будут открывать это меню без мелькания обычного «Пуска».")
                 };
                 return self.toast(msg);
             }
-            C_EXPORT => return self.popup(Popup::Export),
-            C_IMPORT => return self.popup(Popup::Pick { what: PickFor::Import }),
             C_ADD_SHORTCUT => {
                 if let Ctx::Empty(x, y) = ctx {
                     self.popup(Popup::Pick { what: PickFor::Shortcut(x, y) });
@@ -1992,7 +2096,7 @@ impl App {
                 if let Some(i) = item {
                     let cur = self.items()[i].label.clone();
                     let cur = if cur.is_empty() { self.label_of(&self.items()[i]) } else { cur };
-                    self.ask(InputFor::Rename(i), "Подпись", cur, "Пусто — имя по умолчанию. Enter — готово, Esc — отмена");
+                    self.ask(InputFor::Rename(i), crate::lang::tr("Подпись"), cur, crate::lang::tr("Пусто — имя по умолчанию. Enter — готово, Esc — отмена"));
                 }
                 return;
             }
@@ -2005,7 +2109,7 @@ impl App {
             C_ARGS => {
                 if let Some(Kind::Shortcut { args, .. }) = item.map(|i| &self.items()[i].kind) {
                     let a = args.clone();
-                    self.ask(InputFor::Args(item.unwrap()), "Параметры запуска", a, "Например: --profile work. Можно %ПЕРЕМЕННЫЕ%");
+                    self.ask(InputFor::Args(item.unwrap()), crate::lang::tr("Параметры запуска"), a, crate::lang::tr("Например: --profile work. Можно %ПЕРЕМЕННЫЕ%"));
                 }
                 return;
             }
@@ -2016,30 +2120,30 @@ impl App {
                         Kind::Folder { path, .. } => path.clone(),
                         _ => return,
                     };
-                    self.ask(InputFor::Target(i), "Путь или объект", cur, "Путь, адрес, shell:Папка, shell:AppsFolder\\…, ::{CLSID}, %ПЕРЕМЕННАЯ%");
+                    self.ask(InputFor::Target(i), crate::lang::tr("Путь или объект"), cur, crate::lang::tr("Путь, адрес, shell:Папка, shell:AppsFolder\\…, ::{CLSID}, %ПЕРЕМЕННАЯ%"));
                 }
                 return;
             }
             C_MENU_SIZE => {
                 let s = &self.layout.settings;
                 let cur = format!("{}×{}", s.width, s.height);
-                return self.ask(InputFor::MenuSize, "Размер меню (ширина×высота)", cur, "В точках при масштабе 100 %. Края меню можно и тащить");
+                return self.ask(InputFor::MenuSize, crate::lang::tr("Размер меню (ширина×высота)"), cur, crate::lang::tr("В точках при масштабе 100 %. Края меню можно и тащить"));
             }
             C_ACCENT => {
                 let cur = self.layout.theme.accent.clone();
-                return self.ask(InputFor::Accent, "Цвет акцента", cur, "#rrggbb. Остальные цвета — в layout.toml, раздел [theme]");
+                return self.ask(InputFor::Accent, crate::lang::tr("Цвет акцента"), cur, crate::lang::tr("#rrggbb. Остальные цвета — в layout.toml, раздел [theme]"));
             }
             C_FONT => {
                 let cur = self.layout.settings.font.clone();
-                return self.ask(InputFor::Font, "Шрифт", cur, "Имя установленного шрифта, например Segoe UI Variable Text");
+                return self.ask(InputFor::Font, crate::lang::tr("Шрифт"), cur, crate::lang::tr("Имя установленного шрифта, например Segoe UI Variable Text"));
             }
             C_LABEL_DEFAULT => {
                 let cur = format!("{}", self.layout.settings.label_size);
-                return self.ask(InputFor::LabelSize, "Размер подписей по умолчанию", cur, "У каждого ярлыка можно задать свой: Подпись → Размер");
+                return self.ask(InputFor::LabelSize, crate::lang::tr("Размер подписей по умолчанию"), cur, crate::lang::tr("У каждого ярлыка можно задать свой: Подпись → Размер"));
             }
             C_PAGE_RENAME => {
                 let cur = self.layout.pages[self.page].name.clone();
-                return self.ask(InputFor::PageName, "Имя страницы", cur, "");
+                return self.ask(InputFor::PageName, crate::lang::tr("Имя страницы"), cur, "");
             }
             id if (C_PWR..C_PWR + 20).contains(&id) => {
                 if let Some(s) = Sys::ALL.get((id - C_PWR) as usize) {
@@ -2215,7 +2319,7 @@ impl App {
                 if let Ctx::Empty(x, y) = ctx {
                     self.add(Kind::Text, x, y, 160.0, 32.0);
                     let i = self.items().len() - 1;
-                    self.items_mut()[i].label = "Надпись".into();
+                    self.items_mut()[i].label = crate::lang::tr("Надпись").into();
                     self.items_mut()[i].label_pos = LabelPos::Right;
                 }
             }
@@ -2229,12 +2333,10 @@ impl App {
             C_RUN_SEARCH => s.run_from_search = !s.run_from_search,
             C_RANK => s.rank_by_use = !s.rank_by_use,
             C_HIDDEN => s.show_hidden = !s.show_hidden,
-            C_CATCH_WIN => s.catch_win_key = !s.catch_win_key,
-            C_CATCH_BTN => s.catch_start_button = !s.catch_start_button,
             C_TRAY => s.tray_icon = !s.tray_icon,
             C_PAGE_ADD => {
                 let n = self.layout.pages.len();
-                self.layout.pages.push(config::Page { name: format!("Страница {}", n + 1), items: vec![] });
+                self.layout.pages.push(config::Page { name: crate::lang::trf("Страница {}", &[&(n + 1)]), items: vec![] });
                 self.page = n;
                 self.sel = None;
             }
@@ -2257,7 +2359,14 @@ impl App {
 
     pub(crate) fn panel_command(&mut self, c: PanelCmd) {
         match c {
-            PanelCmd::Export => self.popup(Popup::Export),
+            PanelCmd::Export(all) => self.popup(Popup::Export(all)),
+            PanelCmd::StartButton => self.popup(Popup::Pick { what: PickFor::StartButton }),
+            PanelCmd::Background => self.popup(Popup::Pick { what: PickFor::Background }),
+            PanelCmd::StartFolder => {
+                let d = self.dir.join("StartButtons");
+                let _ = std::fs::create_dir_all(&d);
+                shell::open_in_explorer(&d.display().to_string());
+            }
             PanelCmd::Import => self.popup(Popup::Pick { what: PickFor::Import }),
             PanelCmd::Folder => shell::open_in_explorer(&self.dir.display().to_string()),
         }
@@ -2337,14 +2446,48 @@ impl App {
                     it.image = stored;
                 }
             }
-            PickFor::Import => match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| toml::from_str::<Layout>(&t).map_err(|e| e.to_string())) {
-                Ok(l) if !l.pages.is_empty() => {
-                    self.snapshot();
-                    self.layout = l;
-                    self.page = 0;
+            PickFor::StartButton => {
+                // Копия — в папку картинок кнопки, чтобы появилась в списке.
+                let src = std::path::Path::new(&path);
+                let dir = self.dir.join("StartButtons");
+                let _ = std::fs::create_dir_all(&dir);
+                let Some(name) = src.file_name() else { return };
+                let dest = dir.join(name);
+                if dest != src {
+                    if let Err(e) = std::fs::copy(src, &dest) {
+                        return self.toast(&crate::lang::trf("Не удалось скопировать картинку: {}", &[&e]));
+                    }
                 }
-                Ok(_) => return self.toast("В файле нет страниц"),
-                Err(e) => return self.toast(&format!("Не удалось прочитать раскладку: {e}")),
+                self.snapshot();
+                self.layout.settings.start_button = name.to_string_lossy().into_owned();
+            }
+            PickFor::Background => {
+                self.snapshot();
+                self.layout.settings.bg_image = self.store_image(&path);
+            }
+            PickFor::Import => match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| config::parse_backup(&t)) {
+                Ok(b) => {
+                    if b.pages.is_empty() {
+                        return self.toast(crate::lang::tr("В файле нет страниц"));
+                    }
+                    self.snapshot();
+                    let all = b.settings.is_some();
+                    if let (Some(st), Some(th)) = (b.settings, b.theme) {
+                        // Весь файл настроек: оформление, поведение, цвета.
+                        self.layout.settings = st;
+                        self.layout.theme = th;
+                    }
+                    self.layout.pages = b.pages;
+                    if !b.recent_colors.is_empty() || !b.saved_colors.is_empty() {
+                        self.state.recent_colors = b.recent_colors;
+                        self.state.saved_colors = b.saved_colors;
+                        config::save_state(&self.dir, &self.state);
+                    }
+                    self.page = 0;
+                    self.apply_settings();
+                    self.toast(crate::lang::tr(if all { crate::lang::tr("Загружены раскладка и все настройки") } else { crate::lang::tr("Загружена раскладка") }));
+                }
+                Err(e) => return self.toast(&crate::lang::trf("Не удалось прочитать файл: {}", &[&e])),
             },
         }
         self.after_layout_change();
@@ -2436,7 +2579,7 @@ fn run_popup(hwnd: HWND) {
             let kind = match what {
                 PickFor::Shortcut(..) => Pick::File,
                 PickFor::Folder(..) => Pick::Folder,
-                PickFor::Image(_) => Pick::Image,
+                PickFor::Image(_) | PickFor::StartButton | PickFor::Background => Pick::Image,
                 PickFor::Import => Pick::Layout,
             };
             let path = shell::pick(hwnd, kind);
@@ -2448,14 +2591,15 @@ fn run_popup(hwnd: HWND) {
                 a.picked(what, path);
             });
         }
-        Popup::Export => {
-            let path = shell::save_as(hwnd, "Best Start — раскладка.toml");
+        Popup::Export(all) => {
+            let name = if all { crate::lang::tr("Best Start — все настройки.toml") } else { crate::lang::tr("Best Start — раскладка.toml") };
+            let path = shell::save_as(hwnd, name);
             with_app(|a| {
                 a.modal -= 1;
                 if let Some(p) = path {
-                    let text = toml::to_string_pretty(&a.layout).unwrap_or_default();
+                    let text = config::backup_text(&a.layout, &a.state, all);
                     if let Err(e) = config::write_atomic(std::path::Path::new(&p), &text) {
-                        a.toast(&format!("Не удалось сохранить: {e}"));
+                        a.toast(&crate::lang::trf("Не удалось сохранить: {}", &[&e]));
                     }
                 }
                 if a.visible {
@@ -2492,6 +2636,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_APP_APPS => {
             with_app(|a| a.apps_loaded());
+            return LRESULT(0);
+        }
+        crate::startbtn::WM_APP_BARS => {
+            with_app(|a| a.start_buttons_sync());
             return LRESULT(0);
         }
         WM_APP_SHOW => {
@@ -2609,6 +2757,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 TIMER_KEEP => {
                     with_app(|a| a.keep_tick());
+                }
+                TIMER_FLING => {
+                    with_app(|a| a.fling_tick());
+                }
+                TIMER_CARET => {
+                    with_app(|a| a.caret_tick());
                 }
                 TIMER_WARM => {
                     unsafe {
@@ -2738,15 +2892,11 @@ const C_BACKDROP: u32 = 206;
 const C_OPACITY: u32 = 207;
 const C_FONT: u32 = 213;
 const C_UNDO: u32 = 215;
-const C_EXPORT: u32 = 216;
-const C_IMPORT: u32 = 217;
 const C_FOLDER_CFG: u32 = 218;
 const C_AUTOSTART: u32 = 219;
 const C_QUIT: u32 = 221;
 const C_WINSTART: u32 = 222;
 const C_CLOSE_AFTER: u32 = 225;
-const C_CATCH_WIN: u32 = 226;
-const C_CATCH_BTN: u32 = 227;
 const C_TRAY: u32 = 228;
 const C_HIDDEN: u32 = 229;
 const C_RANK: u32 = 230;

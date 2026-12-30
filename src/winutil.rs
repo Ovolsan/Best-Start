@@ -563,7 +563,7 @@ pub fn restart_elevated() -> Result<(), String> {
 // --- Панель задач над полноэкранной игрой ---------------------------------------------------
 
 /// Окно занимает весь свой монитор (игра, видео на весь экран): панель задач под ним спрятана.
-fn fullscreen(hwnd: HWND) -> bool {
+pub fn fullscreen(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
@@ -622,4 +622,10 @@ pub fn lower_taskbars(bars: &[isize]) {
             let _ = SetWindowPos(HWND(b as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
+}
+
+/// Миллисекунды с запуска программы (точнее, чем GetTickCount: для скорости свайпа).
+pub fn now_ms() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }

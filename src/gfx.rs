@@ -223,6 +223,21 @@ impl Gfx {
         f
     }
 
+    /// Высота текста, перенесённого по словам в ширину `w`.
+    pub fn text_height(&self, s: &str, t: &Text, w: f32) -> f32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let t = Text { wrap: true, trim: false, ..*t };
+        let Some(f) = self.format(&t, false) else { return t.size * 1.4 };
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &f, w.max(10.0), 10_000.0) else { return t.size * 1.4 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return t.size * 1.4;
+            }
+            m.height.ceil()
+        }
+    }
+
     /// Ширина надписи в одну строку.
     pub fn text_width(&self, s: &str, t: &Text) -> f32 {
         let wide: Vec<u16> = s.encode_utf16().collect();

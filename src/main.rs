@@ -10,9 +10,12 @@ mod geom;
 mod gfx;
 mod hooks;
 mod images;
+mod lang;
+mod lang_en;
 mod menus;
 mod picker;
 mod settings;
+mod startbtn;
 mod shell;
 mod view;
 mod winutil;
@@ -44,11 +47,11 @@ fn main() {
         }
     }
     if let Err(e) = std::fs::create_dir_all(&config) {
-        app::fatal(&format!("Не удалось создать папку настроек {}:\n{e}", config.display()));
+        app::fatal(&lang::trf("Не удалось создать папку настроек {}:\n{}", &[&config.display(), &e]));
         return;
     }
     if let Err(e) = app::run(config, edit, from_task) {
-        app::fatal(&format!("Не удалось запустить Best Start:\n{e}"));
+        app::fatal(&lang::trf("Не удалось запустить Best Start:\n{}", &[&e]));
     }
 }
 

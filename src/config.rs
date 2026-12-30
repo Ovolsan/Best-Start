@@ -68,11 +68,11 @@ impl Style {
     pub fn name(self) -> &'static str {
         match self {
             Style::Windows11 => "Windows 11",
-            Style::Tiles => "Плитки",
-            Style::Rounded => "Скруглённые плитки",
+            Style::Tiles => crate::lang::tr("Плитки"),
+            Style::Rounded => crate::lang::tr("Скруглённые плитки"),
             Style::Material => "Material 3",
-            Style::Glass => "Стекло",
-            Style::Metro => "Цветные плитки",
+            Style::Glass => crate::lang::tr("Стекло"),
+            Style::Metro => crate::lang::tr("Цветные плитки"),
         }
     }
 
@@ -158,6 +158,15 @@ pub struct Settings {
     pub folder_font: f32,
     /// Воздух между плитками; меньше нуля — как в шаблоне оформления.
     pub tile_gap: f32,
+    /// Язык: пусто — как в Windows, «ru», «en».
+    pub lang: String,
+    /// Своя картинка кнопки «Пуск» на панели задач (три состояния друг под другом); пусто — обычная кнопка Windows.
+    pub start_button: String,
+    /// Картинка на фоне поля; пусто — без картинки.
+    pub bg_image: String,
+    pub bg_fit: Fit,
+    /// Непрозрачность картинки фона, 0.1–1.
+    pub bg_image_opacity: f32,
 }
 
 impl Default for Settings {
@@ -184,6 +193,11 @@ impl Default for Settings {
             rank_by_use: true,
             folder_font: 0.0,
             tile_gap: -1.0,
+            lang: String::new(),
+            start_button: String::new(),
+            bg_image: String::new(),
+            bg_fit: Fit::Cover,
+            bg_image_opacity: 1.0,
         }
     }
 }
@@ -309,20 +323,20 @@ impl Sys {
 
     pub fn name(self) -> &'static str {
         match self {
-            Sys::AllApps => "Все приложения",
-            Sys::Settings => "Параметры",
-            Sys::Power => "Питание",
-            Sys::Shutdown => "Завершение работы",
-            Sys::Restart => "Перезагрузка",
-            Sys::Sleep => "Спящий режим",
-            Sys::Hibernate => "Гибернация",
-            Sys::Lock => "Заблокировать",
-            Sys::SignOut => "Выйти",
-            Sys::Explorer => "Проводник",
-            Sys::TaskManager => "Диспетчер задач",
-            Sys::Run => "Выполнить",
-            Sys::ControlPanel => "Панель управления",
-            Sys::WindowsStart => "Пуск Windows",
+            Sys::AllApps => crate::lang::tr("Все приложения"),
+            Sys::Settings => crate::lang::tr("Параметры"),
+            Sys::Power => crate::lang::tr("Питание"),
+            Sys::Shutdown => crate::lang::tr("Завершение работы"),
+            Sys::Restart => crate::lang::tr("Перезагрузка"),
+            Sys::Sleep => crate::lang::tr("Спящий режим"),
+            Sys::Hibernate => crate::lang::tr("Гибернация"),
+            Sys::Lock => crate::lang::tr("Заблокировать"),
+            Sys::SignOut => crate::lang::tr("Выйти"),
+            Sys::Explorer => crate::lang::tr("Проводник"),
+            Sys::TaskManager => crate::lang::tr("Диспетчер задач"),
+            Sys::Run => crate::lang::tr("Выполнить"),
+            Sys::ControlPanel => crate::lang::tr("Панель управления"),
+            Sys::WindowsStart => crate::lang::tr("Пуск Windows"),
         }
     }
 
@@ -709,6 +723,23 @@ mod tests {
     }
 
     #[test]
+    fn backup_roundtrips() {
+        let mut l = Layout::default();
+        l.settings.width = 999.0;
+        let st = State { recent_colors: vec!["#123456".into()], ..Default::default() };
+        let all = parse_backup(&backup_text(&l, &st, true)).unwrap();
+        assert_eq!(all.settings.unwrap().width, 999.0);
+        assert_eq!(all.recent_colors, vec!["#123456".to_string()]);
+        assert_eq!(all.pages.len(), l.pages.len());
+        let pages = parse_backup(&backup_text(&l, &st, false)).unwrap();
+        assert!(pages.settings.is_none() && pages.theme.is_none() && pages.recent_colors.is_empty());
+        assert_eq!(pages.pages.len(), l.pages.len());
+        // Старый файл раскладки целиком — это «всё».
+        let old = parse_backup(&toml::to_string_pretty(&l).unwrap()).unwrap();
+        assert!(old.settings.is_some());
+    }
+
+    #[test]
     fn close_rule_roundtrips() {
         let mut it = Item::new(Kind::Text, 0.0, 0.0, 10.0, 10.0);
         it.close = Some(false);
@@ -754,4 +785,45 @@ mod tests {
         unsafe { std::env::set_var("BS_TEST", "X") };
         assert_eq!(expand_env("a%BS_TEST%b%NOPE_ZZ%"), "aXb%NOPE_ZZ%");
     }
+}
+
+/// Файл, сохранённый из настроек: только страницы (раскладка) или всё вместе с настройками и цветами.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Backup {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<Theme>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_colors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_colors: Vec<String>,
+    #[serde(default)]
+    pub pages: Vec<Page>,
+}
+
+pub fn backup_text(l: &Layout, st: &State, all: bool) -> String {
+    let b = Backup {
+        version: l.version,
+        settings: all.then(|| l.settings.clone()),
+        theme: all.then(|| l.theme.clone()),
+        recent_colors: if all { st.recent_colors.clone() } else { Vec::new() },
+        saved_colors: if all { st.saved_colors.clone() } else { Vec::new() },
+        pages: l.pages.clone(),
+    };
+    toml::to_string_pretty(&b).unwrap_or_default()
+}
+
+/// Файл раскладки или всех настроек (и старый layout.toml целиком — это тоже «всё»).
+pub fn parse_backup(text: &str) -> Result<Backup, String> {
+    let mut b: Backup = toml::from_str(text).map_err(|e| e.to_string())?;
+    if b.settings.is_some() && b.theme.is_none() {
+        b.theme = Some(Theme::default());
+    }
+    if b.settings.is_none() {
+        b.theme = None;
+    }
+    Ok(b)
 }

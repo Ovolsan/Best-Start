@@ -181,6 +181,133 @@ pub fn icon_square(area: Rect, scale: f32) -> Rect {
     Rect::xywh(cx - side / 2.0, cy - side / 2.0, side, side)
 }
 
+// --- Ярлыки упираются друг в друга ------------------------------------------------------
+
+const EPS: f32 = 0.01;
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.l < b.r - EPS && b.l < a.r - EPS && a.t < b.b - EPS && b.t < a.b - EPS
+}
+
+/// Насколько можно сдвинуть по одной оси, не заехав на препятствия.
+fn sweep(moving: &[Rect], others: &[&Rect], d: f32, horizontal: bool) -> f32 {
+    let mut d = d;
+    for m in moving {
+        for o in others {
+            let (along, across) = if horizontal { ((m.l, m.r, o.l, o.r), (m.t, m.b, o.t, o.b)) } else { ((m.t, m.b, o.t, o.b), (m.l, m.r, o.l, o.r)) };
+            // Только то, что стоит на пути (перекрывается поперёк).
+            if !(across.0 < across.3 - EPS && across.2 < across.1 - EPS) {
+                continue;
+            }
+            let (ml, mr, ol, or) = along;
+            if d > 0.0 && ol >= mr - EPS {
+                d = d.min(ol - mr);
+            } else if d < 0.0 && or <= ml + EPS {
+                d = d.max(or - ml);
+            }
+        }
+    }
+    d
+}
+
+/// Сдвиг набора прямоугольников на (`dx`, `dy`) так, чтобы они не заезжали на `others`, а упирались в них.
+/// Если место, куда тянут, свободно целиком — туда можно и «перепрыгнуть». То, что уже пересекалось
+/// в начале (старые раскладки), не мешает.
+pub fn slide(moving: &[Rect], others: &[Rect], dx: f32, dy: f32) -> (f32, f32) {
+    let obstacles: Vec<&Rect> = others.iter().filter(|o| !moving.iter().any(|m| overlap(m, o))).collect();
+    let free = |dx: f32, dy: f32| moving.iter().all(|m| obstacles.iter().all(|o| !overlap(&m.offset(dx, dy), o)));
+    if free(dx, dy) {
+        return (dx, dy);
+    }
+    let shifted = |dx: f32, dy: f32| moving.iter().map(|m| m.offset(dx, dy)).collect::<Vec<_>>();
+    // Сначала вбок, потом вверх-вниз, и наоборот: берём то, что ближе к желаемому.
+    let ax = sweep(moving, &obstacles, dx, true);
+    let ay = sweep(&shifted(ax, 0.0), &obstacles, dy, false);
+    let by = sweep(moving, &obstacles, dy, false);
+    let bx = sweep(&shifted(0.0, by), &obstacles, dx, true);
+    let dist = |x: f32, y: f32| (x - dx).powi(2) + (y - dy).powi(2);
+    if dist(ax, ay) <= dist(bx, by) { (ax, ay) } else { (bx, by) }
+}
+
+/// Новый размер `r` (левый верхний угол на месте), который не наезжает на `others`.
+pub fn slide_size(r: Rect, others: &[Rect], w: f32, h: f32) -> (f32, f32) {
+    let obstacles: Vec<&Rect> = others.iter().filter(|o| !overlap(&r, o)).collect();
+    let want = Rect::xywh(r.l, r.t, w, h);
+    if obstacles.iter().all(|o| !overlap(&want, o)) {
+        return (w, h);
+    }
+    // Правый край — до ближайшего справа, потом нижний — до ближайшего снизу (и наоборот).
+    let edge = |rect: Rect, d: f32, horizontal: bool| -> f32 {
+        // Растёт только правый (нижний) край: двигаем полоску толщиной 0 на месте этого края.
+        let strip = if horizontal { Rect { l: rect.r, ..rect } } else { Rect { t: rect.b, ..rect } };
+        sweep(&[strip], &obstacles, d, horizontal)
+    };
+    let a_w = r.w() + edge(r, w - r.w(), true);
+    let a_h = r.h() + edge(Rect::xywh(r.l, r.t, a_w, r.h()), h - r.h(), false);
+    let b_h = r.h() + edge(r, h - r.h(), false);
+    let b_w = r.w() + edge(Rect::xywh(r.l, r.t, r.w(), b_h), w - r.w(), true);
+    let dist = |x: f32, y: f32| (x - w).powi(2) + (y - h).powi(2);
+    if dist(a_w, a_h) <= dist(b_w, b_h) { (a_w, a_h) } else { (b_w, b_h) }
+}
+
+// --- Прокрутка по инерции ----------------------------------------------------------------
+
+/// Быстрый свайп листает дальше, медленный — чуть-чуть: скорость в конце движения
+/// продолжается и плавно гаснет.
+#[derive(Default, Clone, Debug)]
+pub struct Fling {
+    pts: Vec<(f64, f32)>,
+    /// Скорость прокрутки, точек в миллисекунду.
+    pub v: f32,
+}
+
+/// За сколько мс скорость гаснет в e раз: весь путь по инерции = скорость × TAU.
+pub const FLING_TAU: f32 = 325.0;
+
+impl Fling {
+    /// Новая точка движения: время (мс) и положение прокрутки.
+    pub fn track(&mut self, t: f64, pos: f32) {
+        self.v = 0.0;
+        self.pts.push((t, pos));
+        // Нужны только последние 100 мс.
+        while self.pts.len() > 2 && t - self.pts[0].0 > 100.0 {
+            self.pts.remove(0);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.pts.clear();
+        self.v = 0.0;
+    }
+
+    /// Палец подняли: скорость по последним 100 мс. Если перед этим палец стоял — инерции нет.
+    pub fn release(&mut self, t: f64) -> f32 {
+        let v = match (self.pts.first(), self.pts.last()) {
+            (Some(a), Some(b)) if b.0 - a.0 >= 8.0 && t - b.0 < 60.0 => (b.1 - a.1) / (b.0 - a.0) as f32,
+            _ => 0.0,
+        };
+        self.pts.clear();
+        self.v = if v.abs() < 0.15 { 0.0 } else { v.clamp(-8.0, 8.0) };
+        self.v
+    }
+
+    pub fn active(&self) -> bool {
+        self.v.abs() > 0.02
+    }
+
+    /// Следующий кадр через `dt` мс: на сколько сдвинуть прокрутку.
+    pub fn step(&mut self, dt: f32) -> f32 {
+        let k = (-dt / FLING_TAU).exp();
+        // Путь за кадр — интеграл скорости, которая гаснет по экспоненте.
+        let d = self.v * FLING_TAU * (1.0 - k);
+        self.v *= k;
+        if !self.active() {
+            self.v = 0.0;
+        }
+        d
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -208,6 +335,53 @@ mod tests {
         assert_eq!(g.max_scroll(), 60.0);
         assert_eq!(g.scroll, 60.0);
         assert_eq!(g.entry_at(300.0, 5.0), Some(7));
+    }
+
+
+    #[test]
+    fn tiles_stop_at_each_other() {
+        let a = Rect::xywh(0.0, 0.0, 80.0, 80.0);
+        let b = Rect::xywh(100.0, 0.0, 80.0, 80.0);
+        // Вправо на 50 — упирается: зазор 20.
+        assert_eq!(slide(&[a], &[b], 50.0, 0.0), (20.0, 0.0));
+        // Наискось: вбок упирается, вниз едет.
+        assert_eq!(slide(&[a], &[b], 50.0, 30.0), (20.0, 30.0));
+        // Далеко за препятствие на свободное место — перепрыгивает.
+        assert_eq!(slide(&[a], &[b], 200.0, 0.0), (200.0, 0.0));
+        // Ниже препятствия — свободно.
+        assert_eq!(slide(&[a], &[b], 50.0, 90.0), (50.0, 90.0));
+        // Уже пересекались — не мешает.
+        let c = Rect::xywh(40.0, 0.0, 80.0, 80.0);
+        assert_eq!(slide(&[a], &[c], 10.0, 0.0), (10.0, 0.0));
+        // Растягивание упирается в соседа справа.
+        assert_eq!(slide_size(a, &[b], 150.0, 80.0), (100.0, 80.0));
+        assert_eq!(slide_size(a, &[b], 90.0, 120.0), (90.0, 120.0));
+    }
+
+    #[test]
+    fn fling_depends_on_speed() {
+        let run = |speed: f32| {
+            let mut f = Fling::default();
+            for k in 0..10 {
+                f.track(k as f64 * 10.0, k as f32 * 10.0 * speed);
+            }
+            f.release(95.0);
+            let mut total = 0.0;
+            for _ in 0..500 {
+                total += f.step(16.0);
+            }
+            total
+        };
+        let slow = run(0.1);
+        let fast = run(2.0);
+        assert_eq!(slow, 0.0);
+        assert!(fast > 500.0 && fast < 700.0, "{fast}");
+        assert!(run(1.0) < fast);
+        // Палец остановился перед отпусканием — инерции нет.
+        let mut f = Fling::default();
+        f.track(0.0, 0.0);
+        f.track(20.0, 50.0);
+        assert_eq!(f.release(200.0), 0.0);
     }
 
     #[test]

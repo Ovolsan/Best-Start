@@ -23,6 +23,7 @@ pub const CLASS: PCWSTR = w!("BestStart.Folder");
 const W: f32 = 340.0;
 const HEAD: f32 = 44.0;
 const MAX_ITEMS: usize = 3000;
+const TIMER_FLING: usize = 1;
 
 struct Entry {
     name: String,
@@ -58,6 +59,9 @@ pub struct FolderView {
     /// Нажатие: указатель, y в начале, прокрутка в начале, сдвинули ли (тогда это прокрутка).
     press: Option<(u32, f32, f32, bool, Option<Hit>)>,
     kb: Option<usize>,
+    /// Прокрутка по инерции после свайпа.
+    fling: crate::geom::Fling,
+    fling_t: f64,
 }
 
 fn read_level(folder: IShellItem, show_hidden: bool) -> Level {
@@ -105,14 +109,14 @@ impl App {
     pub(crate) fn open_folder(&mut self, anchor: POINT, target: &str, item: Option<usize>) {
         self.close_folder();
         let Some(folder) = shell::parse_item(target) else {
-            return self.toast(&format!("Папка не найдена: {target}"));
+            return self.toast(&crate::lang::trf("Папка не найдена: {}", &[&target]));
         };
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
-        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — папка"), WS_POPUP, 0, 0, 340, 400, Some(self.hwnd), None, hinst, None) }) else { return };
+        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, &windows::core::HSTRING::from(crate::lang::tr("Best Start — папка")), WS_POPUP, 0, 0, 340, 400, Some(self.hwnd), None, hinst, None) }) else { return };
         let th = self.th();
         winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
         let level = read_level(folder, self.layout.settings.show_hidden);
-        self.folder = Some(FolderView { hwnd, target: None, scale: self.scale, size: (0, 0), anchor, item, stack: vec![level], hover: None, press: None, kb: None });
+        self.folder = Some(FolderView { hwnd, target: None, scale: self.scale, size: (0, 0), anchor, item, stack: vec![level], hover: None, press: None, kb: None, fling: Default::default(), fling_t: 0.0 });
         self.place_folder();
         winutil::cloak(hwnd, true);
         unsafe {
@@ -296,7 +300,7 @@ impl App {
                     }
                 }
                 if lv.entries.is_empty() {
-                    p.text("Папка пуста", Rect::xywh(0.0, HEAD, w, row), &Text::new(font, th.muted).center());
+                    p.text(crate::lang::tr("Папка пуста"), Rect::xywh(0.0, HEAD, w, row), &Text::new(font, th.muted).center());
                 }
             });
             // Заголовок: назад, имя папки, «Открыть».
@@ -314,7 +318,7 @@ impl App {
             }
             let open = Rect::xywh(w - 100.0, 8.0, 92.0, 28.0);
             p.fill_round(open, rad, if f.hover == Some(Hit::Open) { th.active } else { th.hover });
-            p.text("Открыть", open, &Text::new(12.0, th.text).center());
+            p.text(crate::lang::tr("Открыть"), open, &Text::new(12.0, th.text).center());
             p.line_text(&lv.title, Rect { l: tl, r: open.l - 8.0, ..head }, &Text::new(font.max(13.0), accent_text(&th)).bold(true));
             // Полоса прокрутки.
             if max_scroll > 0.0 {
@@ -354,6 +358,10 @@ impl App {
                     unsafe { SetCapture(self.folder.as_ref().unwrap().hwnd) };
                 }
                 let f = self.folder.as_mut().unwrap();
+                f.fling.stop();
+                unsafe {
+                    let _ = KillTimer(Some(f.hwnd), TIMER_FLING);
+                }
                 let s0 = f.stack.last().map_or(0.0, |l| l.scroll);
                 f.press = Some((id, y, s0, false, hit));
                 self.render_folder();
@@ -373,6 +381,7 @@ impl App {
                             if let Some(lv) = f.stack.last_mut() {
                                 lv.scroll = v;
                             }
+                            f.fling.track(winutil::now_ms(), *s0 - (y - *y0));
                             self.render_folder();
                         }
                     }
@@ -390,6 +399,15 @@ impl App {
                 }
                 let (x, y) = self.folder_point(lp);
                 let press = self.folder.as_mut().unwrap().press.take();
+                if let Some((_, _, _, true, _)) = press {
+                    // Быстрый свайп — список листается дальше сам и плавно останавливается.
+                    let f = self.folder.as_mut().unwrap();
+                    let t = winutil::now_ms();
+                    if f.fling.release(t) != 0.0 {
+                        f.fling_t = t;
+                        unsafe { SetTimer(Some(f.hwnd), TIMER_FLING, 15, None) };
+                    }
+                }
                 if let Some((_, _, _, false, Some(hit))) = press {
                     if self.folder_hit(x, y) == Some(hit) {
                         self.folder_activate(hit);
@@ -399,6 +417,26 @@ impl App {
                 if self.folder.is_some() {
                     self.render_folder();
                 }
+            }
+            WM_TIMER if wp.0 == TIMER_FLING => {
+                let t = winutil::now_ms();
+                let max = self.folder_max_scroll();
+                let f = self.folder.as_mut().unwrap();
+                let d = f.fling.step((t - f.fling_t) as f32);
+                f.fling_t = t;
+                let mut stop = !f.fling.active();
+                if let Some(lv) = f.stack.last_mut() {
+                    let v = lv.scroll + d;
+                    stop |= v <= 0.0 || v >= max;
+                    lv.scroll = v.clamp(0.0, max);
+                }
+                if stop {
+                    f.fling.stop();
+                    unsafe {
+                        let _ = KillTimer(Some(f.hwnd), TIMER_FLING);
+                    }
+                }
+                self.render_folder();
             }
             WM_POINTERLEAVE => {
                 if let Some(f) = &mut self.folder {

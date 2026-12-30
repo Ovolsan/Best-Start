@@ -157,7 +157,7 @@ fn fill(menu: HMENU, folder: &IShellItem) {
     // Первый пункт — сама папка в Проводнике.
     let own = add_shell(folder.clone());
     unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, own as usize, w!("Открыть папку"));
+        let _ = AppendMenuW(menu, MF_STRING, own as usize, &HSTRING::from(crate::lang::tr("Открыть папку")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
     let mut children: Vec<(String, IShellItem, bool)> = Vec::new();
@@ -190,7 +190,7 @@ fn fill(menu: HMENU, folder: &IShellItem) {
     children.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| shell::natural_cmp(&a.0, &b.0)));
     if children.is_empty() {
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("(пусто)"));
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(crate::lang::tr("(пусто)")));
         }
         return;
     }
@@ -214,7 +214,7 @@ fn fill(menu: HMENU, folder: &IShellItem) {
     }
     if more > 0 {
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, own as usize, &HSTRING::from(format!("Ещё {more} — открыть папку")));
+            let _ = AppendMenuW(menu, MF_STRING, own as usize, &HSTRING::from(crate::lang::trf("Ещё {} — открыть папку", &[&more])));
         }
     }
 }

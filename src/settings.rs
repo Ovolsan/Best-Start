@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::config::{Backdrop, Place, Style};
 use crate::field::Field;
 use crate::gfx::{Rect, Target, Text};
+use crate::lang::{tr, trf};
 use crate::view::{mix, on_accent, paint_field, place_caret};
 use crate::{hooks, winutil};
 use windows::Win32::Foundation::*;
@@ -23,20 +24,20 @@ const CR: f32 = W - 16.0;
 const TOP: f32 = 56.0;
 
 /// Разделы настроек.
-const CATS: [&str; 7] = ["Оформление", "Цвета и фон", "Шрифт и подписи", "Меню", "Поведение", "Windows и права", "Раскладка"];
+const CATS: [&str; 7] = ["Оформление", "Цвета и фон", "Шрифт и подписи", "Меню", "Поведение", "Windows и «Пуск»", "Раскладка и файлы"];
+const LANGS: [(&str, &str); 3] = [("", "Как в Windows"), ("ru", "Русский"), ("en", "English")];
+const FITS: [(crate::config::Fit, &str); 3] = [(crate::config::Fit::Cover, "Заполнить"), (crate::config::Fit::Contain, "Вписать"), (crate::config::Fit::Stretch, "Растянуть")];
 
-/// Слова для поиска у переключателей (в том же порядке, что TOGGLES).
-const TOGGLE_WORDS: [&str; 10] = [
-    "закрывать запуск программа после",
-    "поиск набор текст печатать",
-    "enter команда выполнить поиск",
-    "частые программы поиск порядок",
-    "скрытые файлы папки",
-    "экранная клавиатура касание сенсор поле ввода",
-    "клавиша win клавиатура перехват",
-    "кнопка пуск мышь перехват мод",
-    "трей значок",
-    "автозапуск запускать windows вход",
+/// Переключатели: подпись, слова для поиска, раздел.
+const TOGGLES: [(&str, &str, usize); 8] = [
+    ("Закрывать меню после запуска программы", "закрывать запуск программа после", 4),
+    ("Набор текста — сразу поиск", "поиск набор текст печатать", 4),
+    ("Enter без результатов — выполнить как команду", "enter команда выполнить поиск", 4),
+    ("Частые программы выше в поиске", "частые программы поиск порядок", 4),
+    ("Скрытые файлы в папках-меню", "скрытые файлы папки", 4),
+    ("Экранная клавиатура при касании поля ввода", "экранная клавиатура касание сенсор поле ввода", 4),
+    ("Значок в трее", "трей значок", 5),
+    ("Запускать вместе с Windows", "автозапуск запускать windows вход", 5),
 ];
 
 struct Block {
@@ -80,9 +81,18 @@ enum Id {
     Elevate,
     Cat(usize),
     SearchField,
-    Export,
+    Export(bool),
     Import,
     Folder,
+    Lang(usize),
+    /// Кнопка «Пуск»: 0 — обычная Windows, дальше — картинки из списка.
+    StartImg(usize),
+    StartPick,
+    StartFolder,
+    BgPick,
+    BgClear,
+    BgFit(usize),
+    BgOpacity(i32),
 }
 
 enum Kind {
@@ -97,6 +107,8 @@ enum Kind {
     Field,
     Font(String, bool),
     Value(String),
+    /// Картинка кнопки «Пуск»: путь (пусто — обычная кнопка Windows), выбрана ли.
+    StartImg(String, bool),
 }
 
 struct Ctl {
@@ -122,9 +134,22 @@ pub struct Panel {
     /// Открытый раздел.
     cat: usize,
     focus: Option<Id>,
+    /// Окно отодвинули за заголовок: больше не ставим его само рядом с меню.
+    moved: bool,
+    /// Перетаскивание окна: где был указатель и окно в начале.
+    moving: Option<(POINT, RECT)>,
+    /// Прокрутка по инерции.
+    fling: crate::geom::Fling,
+    fling_t: f64,
 }
 
+const TIMER_FLING: usize = 1;
+
 impl Panel {
+    pub fn has_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
     fn field_mut(&mut self, id: Id) -> &mut Field {
         match id {
             Id::FontField => &mut self.font,
@@ -133,20 +158,6 @@ impl Panel {
         }
     }
 }
-
-/// Переключатели «Поведение»: подпись и поле настроек.
-const TOGGLES: [&str; 10] = [
-    "Закрывать меню после запуска программы",
-    "Набор текста — сразу поиск",
-    "Enter без результатов — выполнить как команду",
-    "Частые программы выше в поиске",
-    "Скрытые файлы в папках-меню",
-    "Экранная клавиатура при касании поля ввода",
-    "Клавиша Win открывает Best Start",
-    "Перехват кнопки «Пуск» без мода и подмена обычного «Пуска»",
-    "Значок в трее",
-    "Запускать вместе с Windows",
-];
 
 impl App {
     fn toggle_value(&self, k: usize) -> bool {
@@ -158,9 +169,7 @@ impl App {
             3 => s.rank_by_use,
             4 => s.show_hidden,
             5 => s.touch_keyboard,
-            6 => s.catch_win_key,
-            7 => s.catch_start_button,
-            8 => s.tray_icon,
+            6 => s.tray_icon,
             _ => winutil::autostart_enabled(),
         }
     }
@@ -171,13 +180,14 @@ impl App {
             return;
         }
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
-        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — настройки"), WS_POPUP, 0, 0, 600, 600, Some(self.hwnd), None, hinst, None) };
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, &windows::core::HSTRING::from(tr("Best Start — настройки")), WS_POPUP, 0, 0, 600, 600, Some(self.hwnd), None, hinst, None) };
         let Ok(hwnd) = hwnd else { return };
         let th = self.th();
         winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
         let font = Field::new(String::new());
         let accent = Field::new(self.layout.theme.accent.clone());
-        self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, search: Field::new(String::new()), cat: 0, focus: None });
+        self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, search: Field::new(String::new()), cat: 0, focus: Some(Id::SearchField), moved: false, moving: None, fling: Default::default(), fling_t: 0.0 });
+        crate::view::caret_reset();
         self.place_panel();
         // Как и меню: окно открывается уже нарисованным.
         winutil::cloak(hwnd, true);
@@ -210,6 +220,10 @@ impl App {
         let (_, work) = winutil::monitor_at(POINT { x: (mr.left + mr.right) / 2, y: (mr.top + mr.bottom) / 2 });
         let k = self.scale;
         p.scale = k;
+        if p.moved {
+            // Отодвинули сами — остаётся там, где оставили.
+            return;
+        }
         let w = (W * k).round() as i32;
         let h = ((mr.bottom - mr.top).max((480.0 * k) as i32)).min(work.bottom - work.top);
         let x = if mr.right + w <= work.right {
@@ -238,12 +252,12 @@ impl App {
         let mut v: Vec<Ctl> = Vec::new();
         // Неподвижная часть: заголовок, поиск, закрыть, разделы.
         let fixed = |v: &mut Vec<Ctl>, r: Rect, kind: Kind, id: Option<Id>| v.push(Ctl { r, kind, id, fixed: true });
-        fixed(&mut v, Rect::xywh(PAD, PAD, NAV - PAD, 28.0), Kind::Header("Настройки".into()), None);
+        fixed(&mut v, Rect::xywh(PAD, PAD, NAV - PAD, 28.0), Kind::Header(tr("Настройки").into()), None);
         fixed(&mut v, Rect::xywh(CL, PAD - 2.0, inner - 44.0, ROW), Kind::Field, Some(Id::SearchField));
         fixed(&mut v, Rect::xywh(CR - 34.0, PAD - 2.0, 34.0, ROW), Kind::Button("\u{E711}".into(), false), Some(Id::Close));
         let searching = !p.search.text.trim().is_empty();
         for (k, name) in CATS.iter().enumerate() {
-            fixed(&mut v, Rect::xywh(8.0, TOP + 4.0 + k as f32 * 40.0, NAV - 16.0, 36.0), Kind::Nav((*name).into(), !searching && p.cat == k), Some(Id::Cat(k)));
+            fixed(&mut v, Rect::xywh(8.0, TOP + 4.0 + k as f32 * 40.0, NAV - 16.0, 36.0), Kind::Nav(tr(name).into(), !searching && p.cat == k), Some(Id::Cat(k)));
         }
         // Прокручиваемая часть.
         let q = p.search.text.trim().to_lowercase();
@@ -251,13 +265,15 @@ impl App {
         let mut last_cat = usize::MAX;
         let mut found = 0;
         for b in blocks {
-            let show = if searching { b.cat != usize::MAX && (b.title.to_lowercase().contains(&q) || b.words.to_lowercase().contains(&q)) } else { b.cat == p.cat };
+            // Ищем и по-русски, и на языке интерфейса.
+            let hay = format!("{} {} {}", b.title, b.words, tr_words(&b.words)).to_lowercase();
+            let show = if searching { b.cat != usize::MAX && hay.contains(&q) } else { b.cat == p.cat };
             if !show {
                 continue;
             }
             found += 1;
             if searching && b.cat != last_cat {
-                v.push(Ctl { r: Rect::xywh(CL, y, inner, 22.0), kind: Kind::Label(format!("Раздел «{}»", CATS[b.cat])), id: None, fixed: false });
+                v.push(Ctl { r: Rect::xywh(CL, y, inner, 22.0), kind: Kind::Label(trf("Раздел «{}»", &[&tr(CATS[b.cat])])), id: None, fixed: false });
                 y += 24.0;
             }
             last_cat = b.cat;
@@ -268,7 +284,7 @@ impl App {
             y += b.h;
         }
         if searching && found == 0 {
-            v.push(Ctl { r: Rect::xywh(CL, y, inner, 40.0), kind: Kind::Label("Ничего не нашлось. Попробуйте другое слово: «шрифт», «фон», «клавиша», «размер»…".into()), id: None, fixed: false });
+            v.push(Ctl { r: Rect::xywh(CL, y, inner, 40.0), kind: Kind::Label(tr("Ничего не нашлось. Попробуйте другое слово: «шрифт», «фон», «клавиша», «размер»…").into()), id: None, fixed: false });
             y += 44.0;
         }
         let _ = s;
@@ -308,7 +324,9 @@ impl App {
             v.push(Ctl { r: Rect::xywh(CL, *y, inner, 24.0), kind: Kind::Header(t.into()), id: None, fixed: false });
             *y += 28.0;
         };
-        let label = |v: &mut Vec<Ctl>, y: &mut f32, t: String, h: f32| {
+        // Пояснение: высота — по тексту (переносится по словам, не обрезается).
+        let label = |v: &mut Vec<Ctl>, y: &mut f32, t: String, _h: f32| {
+            let h = gfx.text_height(&t, &Text::new(12.0, [0.0; 4]).wrap(true), inner).max(18.0) + 4.0;
             v.push(Ctl { r: Rect::xywh(CL, *y, inner, h), kind: Kind::Label(t), id: None, fixed: false });
             *y += h + 4.0;
         };
@@ -321,41 +339,59 @@ impl App {
         let sw = 30.0;
 
         // 0 — Оформление.
-        block(0, "Шаблон оформления", "стиль windows 11 плитки скруглённые material md3 стекло metro цветные дизайн тема", &mut |v, y| {
-            header(v, y, "Шаблон оформления");
-            buttons(v, y, Style::ALL.iter().enumerate().map(|(k, st)| (st.name().to_string(), s.style == *st, Id::Style(k))).collect());
+        block(0, tr("Язык"), crate::lang::tr("язык language english русский"), &mut |v, y| {
+            header(v, y, tr("Язык"));
+            buttons(v, y, LANGS.iter().enumerate().map(|(k, (code, name))| (if code.is_empty() { tr(name).to_string() } else { name.to_string() }, s.lang == *code, Id::Lang(k))).collect());
         });
-        block(0, "Отступ между плитками", "воздух промежуток расстояние плитки зазор", &mut |v, y| {
-            stepper(v, y, "Отступ между плитками", format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
+        block(0, tr("Шаблон оформления"), crate::lang::tr("стиль windows 11 плитки скруглённые material md3 стекло metro цветные дизайн тема"), &mut |v, y| {
+            header(v, y, tr("Шаблон оформления"));
+            buttons(v, y, Style::ALL.iter().enumerate().map(|(k, st)| (tr(st.name()).to_string(), s.style == *st, Id::Style(k))).collect());
+        });
+        block(0, tr("Отступ между плитками"), crate::lang::tr("воздух промежуток расстояние плитки зазор"), &mut |v, y| {
+            stepper(v, y, tr("Отступ между плитками"), format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
         });
         // 1 — Цвета и фон.
-        block(1, "Цвет акцента", "акцент цвет палитра пипетка код", &mut |v, y| {
-            header(v, y, "Цвет акцента");
+        block(1, tr("Цвет акцента"), crate::lang::tr("акцент цвет палитра пипетка код"), &mut |v, y| {
+            header(v, y, tr("Цвет акцента"));
             for (k, c) in SWATCHES.iter().enumerate() {
                 let on = self.layout.theme.accent.eq_ignore_ascii_case(c);
                 v.push(Ctl { r: Rect::xywh(CL + k as f32 * (sw + 8.0), *y, sw, sw), kind: Kind::Swatch((*c).into(), on), id: Some(Id::Swatch(k)), fixed: false });
             }
             *y += sw + 8.0;
             v.push(Ctl { r: Rect::xywh(CL, *y, inner - 110.0, ROW), kind: Kind::Field, id: Some(Id::AccentField), fixed: false });
-            v.push(Ctl { r: Rect::xywh(CR - 102.0, *y, 102.0, ROW), kind: Kind::Button("Палитра…".into(), false), id: Some(Id::Palette(0)), fixed: false });
+            v.push(Ctl { r: Rect::xywh(CR - 102.0, *y, 102.0, ROW), kind: Kind::Button(tr("Палитра…").into(), false), id: Some(Id::Palette(0)), fixed: false });
             *y += ROW + 6.0;
         });
-        block(1, "Фон меню", "фон цвет размытие акрил прозрачность непрозрачность палитра пипетка стекло", &mut |v, y| {
-            header(v, y, "Фон меню");
+        block(1, tr("Фон меню"), crate::lang::tr("фон цвет размытие акрил прозрачность непрозрачность палитра пипетка стекло"), &mut |v, y| {
+            header(v, y, tr("Фон меню"));
             for (k, c) in BG_SWATCHES.iter().enumerate() {
                 let on = self.layout.theme.bg.eq_ignore_ascii_case(c);
                 v.push(Ctl { r: Rect::xywh(CL + k as f32 * (sw + 8.0), *y, sw, sw), kind: Kind::Swatch((*c).into(), on), id: Some(Id::BgSwatch(k)), fixed: false });
             }
             *y += sw + 8.0;
-            buttons(v, y, vec![("Свой цвет…".into(), false, Id::Palette(1))]);
-            buttons(v, y, vec![("Сплошной".into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), ("Размытый".into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
-            stepper(v, y, "Непрозрачность фона", format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
-            label(v, y, "Прозрачен только фон, значки и подписи остаются чёткими. Размытие видно, когда непрозрачность ниже 100%.".into(), 34.0);
+            buttons(v, y, vec![(tr("Свой цвет…").into(), false, Id::Palette(1))]);
+            buttons(v, y, vec![(tr("Сплошной").into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), (tr("Размытый").into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
+            stepper(v, y, tr("Непрозрачность фона"), format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
+            label(v, y, tr("Прозрачен только фон, значки и подписи остаются чёткими. Размытие видно, когда непрозрачность ниже 100%.").into(), 34.0);
+        });
+        block(1, tr("Картинка на фоне поля"), crate::lang::tr("картинка фон обои изображение фото поле"), &mut |v, y| {
+            header(v, y, tr("Картинка на фоне поля"));
+            let mut b = vec![(tr("Выбрать картинку…").to_string(), false, Id::BgPick)];
+            if !s.bg_image.is_empty() {
+                b.push((tr("Убрать").to_string(), false, Id::BgClear));
+            }
+            buttons(v, y, b);
+            if !s.bg_image.is_empty() {
+                let name = std::path::Path::new(&s.bg_image).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                label(v, y, trf("Сейчас: {}", &[&name]), 18.0);
+                buttons(v, y, FITS.iter().enumerate().map(|(k, (f, n))| (tr(n).to_string(), s.bg_fit == *f, Id::BgFit(k))).collect());
+                stepper(v, y, tr("Непрозрачность картинки"), format!("{}%", (s.bg_image_opacity * 100.0).round()), Id::BgOpacity(-1), Id::BgOpacity(1));
+            }
         });
         // 2 — Шрифт и подписи.
-        block(2, "Шрифт", "шрифт начертание font", &mut |v, y| {
-            header(v, y, "Шрифт");
-            label(v, y, format!("Сейчас: {}. Чтобы сменить, введите название в поле ниже — появятся подходящие шрифты.", s.font), 36.0);
+        block(2, tr("Шрифт"), crate::lang::tr("шрифт начертание font"), &mut |v, y| {
+            header(v, y, tr("Шрифт"));
+            label(v, y, trf("Сейчас: {}. Чтобы сменить, введите название в поле ниже — появятся подходящие шрифты.", &[&s.font]), 36.0);
             v.push(Ctl { r: Rect::xywh(CL, *y, inner, ROW), kind: Kind::Field, id: Some(Id::FontField), fixed: false });
             *y += ROW + 4.0;
             // Подсказки — только шрифты, подходящие к набранному, каждый своим начертанием.
@@ -365,56 +401,87 @@ impl App {
                 *y += 30.0;
             }
         });
-        block(2, "Размер подписей", "подпись текст размер шрифта ярлык", &mut |v, y| {
-            stepper(v, y, "Размер подписей", format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
+        block(2, tr("Размер подписей"), crate::lang::tr("подпись текст размер шрифта ярлык"), &mut |v, y| {
+            stepper(v, y, tr("Размер подписей"), format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
         });
-        block(2, "Шрифт в папках-меню", "папка меню шрифт размер строки", &mut |v, y| {
+        block(2, tr("Шрифт в папках-меню"), crate::lang::tr("папка меню шрифт размер строки"), &mut |v, y| {
             let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "13".into() };
-            stepper(v, y, "Шрифт в папках-меню", ff, Id::FolderFont(-1), Id::FolderFont(1));
+            stepper(v, y, tr("Шрифт в папках-меню"), ff, Id::FolderFont(-1), Id::FolderFont(1));
         });
         // 3 — Меню.
-        block(3, "Размер меню", "ширина высота размер поле", &mut |v, y| {
-            header(v, y, "Размер и место");
-            stepper(v, y, "Ширина", format!("{}", s.width), Id::Width(-1), Id::Width(1));
-            stepper(v, y, "Высота", format!("{}", s.height), Id::Height(-1), Id::Height(1));
+        block(3, tr("Размер меню"), crate::lang::tr("ширина высота размер поле"), &mut |v, y| {
+            header(v, y, tr("Размер и место"));
+            stepper(v, y, tr("Ширина"), format!("{}", s.width), Id::Width(-1), Id::Width(1));
+            stepper(v, y, tr("Высота"), format!("{}", s.height), Id::Height(-1), Id::Height(1));
         });
-        block(3, "Сетка при перетаскивании", "сетка шаг привязка перетаскивание", &mut |v, y| {
-            label(v, y, "Сетка при перетаскивании".into(), 20.0);
-            buttons(v, y, GRIDS.iter().enumerate().map(|(k, g)| (if *g == 0.0 { "Без сетки".to_string() } else { format!("{g}") }, (s.grid - g).abs() < 0.1, Id::Grid(k))).collect());
+        block(3, tr("Сетка при перетаскивании"), crate::lang::tr("сетка шаг привязка перетаскивание"), &mut |v, y| {
+            label(v, y, tr("Сетка при перетаскивании").into(), 20.0);
+            buttons(v, y, GRIDS.iter().enumerate().map(|(k, g)| (if *g == 0.0 { tr("Без сетки").to_string() } else { format!("{g}") }, (s.grid - g).abs() < 0.1, Id::Grid(k))).collect());
         });
-        block(3, "Где открывать", "положение место центр указатель кнопка пуск", &mut |v, y| {
-            label(v, y, "Где открывать".into(), 20.0);
-            let places = [("У кнопки «Пуск»", Place::Start), ("По центру", Place::Center), ("У указателя", Place::Cursor)];
-            buttons(v, y, places.iter().enumerate().map(|(k, (n, pl))| (n.to_string(), s.place == *pl, Id::Place(k))).collect());
+        block(3, tr("Где открывать"), crate::lang::tr("положение место центр указатель кнопка пуск"), &mut |v, y| {
+            label(v, y, tr("Где открывать").into(), 20.0);
+            let places = [(crate::lang::tr("У кнопки «Пуск»"), Place::Start), (crate::lang::tr("По центру"), Place::Center), (crate::lang::tr("У указателя"), Place::Cursor)];
+            buttons(v, y, places.iter().enumerate().map(|(k, (n, pl))| (tr(n).to_string(), s.place == *pl, Id::Place(k))).collect());
         });
-        block(3, "Отступ от краёв экрана", "отступ край экран панель задач", &mut |v, y| {
-            stepper(v, y, "Отступ от краёв экрана", format!("{}", s.margin), Id::Margin(-1), Id::Margin(1));
+        block(3, tr("Отступ от краёв экрана"), crate::lang::tr("отступ край экран панель задач"), &mut |v, y| {
+            stepper(v, y, tr("Отступ от краёв экрана"), format!("{}", s.margin), Id::Margin(-1), Id::Margin(1));
         });
         // 4 — Поведение: каждый переключатель — свой блок, чтобы находился поиском.
-        for (k, t) in TOGGLES.iter().enumerate() {
-            let cat = if k >= 6 { 5 } else { 4 };
-            block(cat, t, TOGGLE_WORDS[k], &mut |v, y| {
-                v.push(Ctl { r: Rect::xywh(CL, *y, inner, ROW), kind: Kind::Toggle((*t).into(), self.toggle_value(k)), id: Some(Id::Toggle(k)), fixed: false });
-                *y += ROW;
+        for (k, (t, words, cat)) in TOGGLES.iter().enumerate() {
+            block(*cat, tr(t), words, &mut |v, y| {
+                // Длинная подпись переносится на следующую строку, а не обрезается.
+                let h = (gfx.text_height(tr(t), &Text::new(12.0, [0.0; 4]).wrap(true), inner - 6.0 - 56.0) + 14.0).max(ROW);
+                v.push(Ctl { r: Rect::xywh(CL, *y, inner, h), kind: Kind::Toggle(tr(t).into(), self.toggle_value(k)), id: Some(Id::Toggle(k)), fixed: false });
+                *y += h;
             });
         }
-        // 5 — Windows: права, перехват «Пуска».
-        block(5, "Права администратора", "администратор права игры uac запуск", &mut |v, y| {
+        // 5 — Windows и «Пуск».
+        block(5, tr("Кнопка «Пуск» на панели задач"), crate::lang::tr("кнопка пуск значок иконка картинка панель задач start11 логотип"), &mut |v, y| {
+            header(v, y, tr("Кнопка «Пуск» на панели задач"));
+            label(v, y, tr("Своя картинка ложится поверх кнопки Windows. Нажатия на неё пером и пальцем открывают Best Start сразу, без мода Windhawk. Картинка — три состояния друг под другом: обычное, под указателем, нажатое.").into(), 52.0);
+            let cell = 64.0;
+            let per_row = ((inner + 8.0) / (cell + 8.0)).floor().max(1.0) as usize;
+            let mut cells = vec![(String::new(), s.start_button.is_empty())];
+            for path in crate::startbtn::list(&self.dir) {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let on = !s.start_button.is_empty() && (s.start_button == name || std::path::Path::new(&s.start_button) == path);
+                cells.push((path.to_string_lossy().into_owned(), on));
+            }
+            for (k, (path, on)) in cells.into_iter().enumerate() {
+                let (cx, cy) = (k % per_row, k / per_row);
+                v.push(Ctl { r: Rect::xywh(CL + cx as f32 * (cell + 8.0), *y + cy as f32 * (cell + 8.0), cell, cell), kind: Kind::StartImg(path, on), id: Some(Id::StartImg(k)), fixed: false });
+            }
+            let rows = v.iter().filter(|c| matches!(c.kind, Kind::StartImg(..))).count().div_ceil(per_row);
+            *y += rows as f32 * (cell + 8.0) + 4.0;
+            buttons(v, y, vec![(tr("Своя картинка…").into(), false, Id::StartPick), (tr("Папка с картинками").into(), false, Id::StartFolder)]);
+        });
+        block(5, tr("Права администратора"), crate::lang::tr("администратор права игры uac запуск"), &mut |v, y| {
+            header(v, y, tr("Права администратора"));
             if winutil::elevated() {
-                label(v, y, "Best Start работает с правами администратора, как Start11: меню открывается везде, и над играми. Программы из меню запускаются без этих прав, как из обычного «Пуска».".into(), 52.0);
+                label(v, y, tr("Best Start работает с правами администратора, как Start11: меню открывается везде, и над играми. Программы из меню запускаются без этих прав, как из обычного «Пуска».").into(), 52.0);
             } else {
-                label(v, y, "Best Start работает без прав администратора: над играми и окнами администратора меню может не открыться.".into(), 36.0);
-                buttons(v, y, vec![("Перезапустить с правами администратора".into(), false, Id::Elevate)]);
+                label(v, y, tr("Best Start работает без прав администратора: над играми и окнами администратора меню может не открыться.").into(), 36.0);
+                buttons(v, y, vec![(tr("Перезапустить с правами администратора").into(), false, Id::Elevate)]);
             }
         });
-        block(5, "Мод Windhawk", "windhawk мод перо стилус перехват пуск", &mut |v, y| {
-            let mod_line = if hooks::mod_active() { "Мод Windhawk работает: «Пуск» перехватывается без мелькания" } else { "Мод Windhawk не найден: работает свой перехват (README)" };
+        block(5, tr("Клавиша Win и мод Windhawk"), crate::lang::tr("windhawk мод перо стилус перехват пуск клавиша win"), &mut |v, y| {
+            header(v, y, tr("Клавиша Win и мод Windhawk"));
+            label(v, y, tr("Клавиша Win и щелчок мышью по кнопке «Пуск» всегда открывают Best Start. Shift+Win — обычный «Пуск» Windows.").into(), 36.0);
+            let mod_line = if hooks::mod_active() {
+                tr("Мод Windhawk работает: касание кнопки «Пуск» пером и пальцем сразу открывает Best Start.")
+            } else if !s.start_button.is_empty() {
+                tr("Мод Windhawk не нужен: своя кнопка «Пуск» сама принимает касания пера и пальца.")
+            } else {
+                tr("Мод Windhawk не найден. Без него касание кнопки «Пуск» пером или пальцем сначала откроет обычный «Пуск», и Best Start заменит его через мгновение. Чтобы не мелькало — поставьте мод или выберите свою картинку кнопки выше.")
+            };
             label(v, y, mod_line.into(), 36.0);
         });
-        // 6 — Раскладка.
-        block(6, "Раскладка", "раскладка сохранить загрузить файл экспорт импорт папка настроек", &mut |v, y| {
-            header(v, y, "Раскладка");
-            buttons(v, y, vec![("Сохранить в файл…".into(), false, Id::Export), ("Загрузить…".into(), false, Id::Import), ("Папка настроек".into(), false, Id::Folder)]);
+        // 6 — Раскладка и файлы.
+        block(6, tr("Раскладка и настройки в файле"), crate::lang::tr("раскладка сохранить загрузить файл экспорт импорт папка настроек резервная копия"), &mut |v, y| {
+            header(v, y, tr("Раскладка и настройки в файле"));
+            label(v, y, tr("Раскладка — только ярлыки и страницы. «Всё» — ещё и оформление, цвета и поведение. Загрузка сама понимает, что в файле.").into(), 36.0);
+            buttons(v, y, vec![(tr("Сохранить раскладку…").into(), false, Id::Export(false)), (tr("Сохранить всё…").into(), false, Id::Export(true))]);
+            buttons(v, y, vec![(tr("Загрузить из файла…").into(), false, Id::Import), (tr("Папка настроек").into(), false, Id::Folder)]);
         });
         out
     }
@@ -503,11 +570,20 @@ impl App {
                 if hover {
                     g.fill_round(r, rad, th.hover);
                 }
-                let sw = Rect::xywh(r.r - 44.0, r.t + (r.h() - 20.0) / 2.0, 40.0, 20.0);
-                g.fill_round(sw, 10.0, if *on { th.accent } else { th.line });
-                let knob = if *on { Rect::xywh(sw.r - 18.0, sw.t + 2.0, 16.0, 16.0) } else { Rect::xywh(sw.l + 2.0, sw.t + 2.0, 16.0, 16.0) };
-                g.ellipse(knob, if *on { on_accent(&th) } else { th.text });
-                g.text(s, Rect { l: r.l + 6.0, r: sw.l - 8.0, ..r }, &Text::new(12.0, th.text));
+                let sw = Rect::xywh(r.r - 48.0, r.t + (r.h() - 24.0) / 2.0, 44.0, 24.0);
+                if *on {
+                    // Включено: дорожка залита акцентом (если акцент сливается с фоном — цветом текста), кружок справа.
+                    let track = crate::view::accent_text(&th);
+                    let knob_col = if track == th.accent { on_accent(&th) } else { th.bg };
+                    g.fill_round(sw, 12.0, track);
+                    g.ellipse(Rect::xywh(sw.r - 21.0, sw.t + 3.0, 18.0, 18.0), knob_col);
+                } else {
+                    // Выключено: контур и кружок слева.
+                    g.fill_round(sw, 12.0, th.field);
+                    g.stroke_round(sw.inset(0.5), 11.5, th.muted, 1.0);
+                    g.ellipse(Rect::xywh(sw.l + 4.0, sw.t + 4.0, 16.0, 16.0), th.muted);
+                }
+                g.text(s, Rect { l: r.l + 6.0, r: sw.l - 10.0, ..r }, &Text::new(12.0, th.text).wrap(true));
             }
             Kind::Swatch(col, on) => {
                 let cc = crate::config::parse_color(col).unwrap_or(th.accent);
@@ -518,8 +594,8 @@ impl App {
             }
             Kind::Field => {
                 let (f, hint) = match c.id {
-                    Some(Id::FontField) => (&p.font, "Введите название шрифта…"),
-                    Some(Id::SearchField) => (&p.search, "Поиск по настройкам: шрифт, фон, клавиша Win…"),
+                    Some(Id::FontField) => (&p.font, tr("Введите название шрифта…")),
+                    Some(Id::SearchField) => (&p.search, tr("Поиск по настройкам")),
                     _ => (&p.accent, "#rrggbb"),
                 };
                 paint_field(g, &th, r, f, hint, rad.min(8.0), p.focus == c.id);
@@ -527,12 +603,30 @@ impl App {
                     g.glyph('\u{E721}', Rect { l: r.r - 30.0, ..r }, 12.0, th.muted);
                 }
             }
+            Kind::StartImg(path, on) => {
+                g.fill_round(r, rad, if hover { th.hover } else { th.panel });
+                if path.is_empty() {
+                    // Обычная кнопка Windows: четыре квадрата.
+                    let (cx, cy) = ((r.l + r.r) / 2.0, r.t + 26.0);
+                    for (dx, dy) in [(-11.0, -11.0), (1.0, -11.0), (-11.0, 1.0), (1.0, 1.0)] {
+                        g.fill_round(Rect::xywh(cx + dx, cy + dy, 10.0, 10.0), 1.5, th.accent);
+                    }
+                    g.text(tr("Windows"), Rect { t: r.b - 18.0, ..r }, &Text::new(10.0, th.muted).center());
+                } else {
+                    let key = format!("img:startbtn:{path}");
+                    let p2 = path.clone();
+                    g.image(&key, r.inset(8.0), crate::config::Fit::Contain, 1.0, move || first_frame(&p2));
+                }
+                if *on {
+                    g.stroke_round(r.inset(-2.0), rad + 2.0, th.accent, 2.0);
+                }
+            }
             Kind::Font(name, on) => {
                 if *on || hover {
                     g.fill_round(r, rad, if *on { th.active } else { th.hover });
                 }
                 g.text_in(name, Rect { l: r.l + 10.0, r: r.r - 70.0, ..r }, name, 14.0, th.text);
-                g.text_in("Абв Abc", Rect { l: r.r - 70.0, r: r.r - 6.0, ..r }, name, 12.0, th.muted);
+                g.text_in(crate::lang::tr("Абв Abc"), Rect { l: r.r - 70.0, r: r.r - 6.0, ..r }, name, 12.0, th.muted);
             }
         }
     }
@@ -574,6 +668,24 @@ impl App {
                 if mouse {
                     unsafe { SetCapture(self.panel.as_ref().unwrap().hwnd) };
                 }
+                crate::view::caret_reset();
+                {
+                    let p = self.panel.as_mut().unwrap();
+                    p.fling.stop();
+                    unsafe {
+                        let _ = KillTimer(Some(p.hwnd), TIMER_FLING);
+                    }
+                    // Пустое место сверху или слева (заголовок, полоса разделов) — тащим окно.
+                    if hit.is_none() && (y < TOP || x < NAV) {
+                        let mut rc = RECT::default();
+                        unsafe {
+                            let _ = GetWindowRect(p.hwnd, &mut rc);
+                        }
+                        let pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                        p.moving = Some((pt, rc));
+                        return Some(LRESULT(0));
+                    }
+                }
                 // Поле ввода: курсор туда, где коснулись.
                 if let Some((fid @ (Id::FontField | Id::AccentField | Id::SearchField), r)) = hit {
                     let gfx = &self.gfx;
@@ -589,6 +701,15 @@ impl App {
                 self.render_panel();
             }
             WM_POINTERUPDATE => {
+                if let Some((pt0, rc)) = self.panel.as_ref().unwrap().moving {
+                    let pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                    let p = self.panel.as_mut().unwrap();
+                    p.moved = true;
+                    unsafe {
+                        let _ = SetWindowPos(p.hwnd, None, rc.left + pt.x - pt0.x, rc.top + pt.y - pt0.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    return Some(LRESULT(0));
+                }
                 let (x, y) = self.panel_point(lp);
                 let id = (wp.0 & 0xFFFF) as u32;
                 let hit = self.panel_hit(x, y).map(|h| h.0);
@@ -599,6 +720,8 @@ impl App {
                         if *moved || (y - *y0).abs() > 8.0 {
                             *moved = true;
                             p.scroll = (*s0 - (y - *y0)).max(0.0);
+                            let v = p.scroll;
+                            p.fling.track(winutil::now_ms(), v);
                             self.render_panel();
                         }
                     }
@@ -614,8 +737,20 @@ impl App {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                if self.panel.as_mut().unwrap().moving.take().is_some() {
+                    return Some(LRESULT(0));
+                }
                 let (x, y) = self.panel_point(lp);
                 let press = self.panel.as_mut().unwrap().press.take();
+                if let Some((_, _, _, true, _)) = press {
+                    // Быстрый свайп — листается дальше сам.
+                    let p = self.panel.as_mut().unwrap();
+                    let t = winutil::now_ms();
+                    if p.fling.release(t) != 0.0 {
+                        p.fling_t = t;
+                        unsafe { SetTimer(Some(p.hwnd), TIMER_FLING, 15, None) };
+                    }
+                }
                 if let Some((_, _, _, false, Some(id))) = press {
                     if self.panel_hit(x, y).map(|h| h.0) == Some(id) {
                         self.panel_action(id);
@@ -631,7 +766,32 @@ impl App {
                 p.scroll = (p.scroll - delta / 120.0 * 60.0).max(0.0);
                 self.render_panel();
             }
+            WM_TIMER if wp.0 == TIMER_FLING => {
+                let t = winutil::now_ms();
+                let p = self.panel.as_mut().unwrap();
+                let d = p.fling.step((t - p.fling_t) as f32);
+                p.fling_t = t;
+                p.scroll = (p.scroll + d).max(0.0);
+                if !p.fling.active() || p.scroll <= 0.0 {
+                    unsafe {
+                        let _ = KillTimer(Some(p.hwnd), TIMER_FLING);
+                    }
+                }
+                self.render_panel();
+                // Дошли до конца — стоп.
+                let (_, content_h) = self.panel_layout(self.panel.as_ref().unwrap());
+                let p = self.panel.as_mut().unwrap();
+                let max = (content_h - p.size.1 as f32 / p.scale).max(0.0);
+                if p.scroll >= max {
+                    p.scroll = max;
+                    p.fling.stop();
+                    unsafe {
+                        let _ = KillTimer(Some(p.hwnd), TIMER_FLING);
+                    }
+                }
+            }
             WM_KEYDOWN => {
+                crate::view::caret_reset();
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let vk = VIRTUAL_KEY(wp.0 as u16);
                 let p = self.panel.as_mut().unwrap();
@@ -699,6 +859,7 @@ impl App {
                 }
             }
             WM_CHAR => {
+                crate::view::caret_reset();
                 if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
                     let p = self.panel.as_mut().unwrap();
                     if let Some(focus) = p.focus {
@@ -768,7 +929,7 @@ impl App {
             Id::FontField => {
                 // Enter — лучший подходящий шрифт.
                 let Some((_, name)) = self.font_matches(&p.font.text).into_iter().next() else {
-                    return self.toast("Такого шрифта нет");
+                    return self.toast(tr("Такого шрифта нет"));
                 };
                 if let Some(p) = &mut self.panel {
                     p.font = Field::new(String::new());
@@ -866,9 +1027,9 @@ impl App {
             Id::Grid(k) => self.change(|a| a.layout.settings.grid = GRIDS[k]),
             Id::Place(k) => self.change(|a| a.layout.settings.place = [Place::Start, Place::Center, Place::Cursor][k]),
             Id::Margin(d) => self.change(|a| a.layout.settings.margin = step(a.layout.settings.margin, d, 4.0, 0.0, 200.0)),
-            Id::Toggle(9) => {
+            Id::Toggle(7) => {
                 if let Err(e) = winutil::set_autostart(!winutil::autostart_enabled()) {
-                    self.toast(&format!("Автозапуск: {e}"));
+                    self.toast(&trf("Автозапуск: {}", &[&e]));
                 }
             }
             Id::Elevate => {
@@ -891,13 +1052,42 @@ impl App {
                     3 => &mut s.rank_by_use,
                     4 => &mut s.show_hidden,
                     5 => &mut s.touch_keyboard,
-                    6 => &mut s.catch_win_key,
-                    7 => &mut s.catch_start_button,
                     _ => &mut s.tray_icon,
                 };
                 *v = !*v;
             }),
-            Id::Export => self.panel_command(crate::app::PanelCmd::Export),
+            Id::Export(all) => self.panel_command(crate::app::PanelCmd::Export(all)),
+            Id::Lang(k) => {
+                let code = LANGS[k].0.to_string();
+                self.change(|a| a.layout.settings.lang = code);
+                if let Some(p) = &self.panel {
+                    unsafe {
+                        let _ = SetWindowTextW(p.hwnd, &windows::core::HSTRING::from(tr("Best Start — настройки")));
+                    }
+                }
+            }
+            Id::StartImg(k) => {
+                let name = if k == 0 {
+                    String::new()
+                } else {
+                    match crate::startbtn::list(&self.dir).get(k - 1) {
+                        // Из папки настроек — по имени (переживёт перенос папки), иначе — полный путь.
+                        Some(p) if p.parent() == Some(self.dir.join("StartButtons").as_path()) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        Some(p) => p.to_string_lossy().into_owned(),
+                        None => return,
+                    }
+                };
+                self.change(|a| a.layout.settings.start_button = name);
+            }
+            Id::StartPick => self.panel_command(crate::app::PanelCmd::StartButton),
+            Id::StartFolder => self.panel_command(crate::app::PanelCmd::StartFolder),
+            Id::BgPick => self.panel_command(crate::app::PanelCmd::Background),
+            Id::BgClear => self.change(|a| a.layout.settings.bg_image.clear()),
+            Id::BgFit(k) => self.change(|a| a.layout.settings.bg_fit = FITS[k].0),
+            Id::BgOpacity(d) => self.change(|a| {
+                let v = a.layout.settings.bg_image_opacity + d as f32 * 0.1;
+                a.layout.settings.bg_image_opacity = (v * 10.0).round().clamp(1.0, 10.0) / 10.0;
+            }),
             Id::Import => self.panel_command(crate::app::PanelCmd::Import),
             Id::Folder => self.panel_command(crate::app::PanelCmd::Folder),
             Id::AccentField | Id::FontField | Id::SearchField => {}
@@ -926,4 +1116,18 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         return r;
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Слова для поиска — ещё и на языке интерфейса (английские слова лежат в таблице переводов).
+fn tr_words(words: &str) -> String {
+    crate::lang::tr_dyn(words)
+}
+
+/// Первый кадр картинки кнопки «Пуск» (из трёх друг под другом) — для образца в настройках.
+fn first_frame(path: &str) -> Option<crate::gfx::Bgra> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    let n = if h % 3 == 0 && (h / 3) as f32 <= w as f32 * 2.5 { 3 } else { 1 };
+    let img = crate::images::load(path, std::path::Path::new(""), w, h, crate::config::Fit::Stretch)?;
+    let fh = img.h / n;
+    Some(crate::gfx::Bgra { w: img.w, h: fh, px: img.px[..(img.w * fh * 4) as usize].to_vec() })
 }

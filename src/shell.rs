@@ -234,7 +234,7 @@ fn launch_ex(owner: HWND, target: &str, args: &str, workdir: &str, admin: bool, 
     if plain {
         info.lpFile = PCWSTR(f.as_ptr());
     } else {
-        let item = parse_item(&target_x).ok_or_else(|| format!("Не найден объект: {target}"))?;
+        let item = parse_item(&target_x).ok_or_else(|| crate::lang::trf("Не найден объект: {}", &[&target]))?;
         pidl = unsafe { SHGetIDListFromObject(&item) }.map_err(|e| e.message())?;
         info.fMask |= SEE_MASK_IDLIST;
         info.lpIDList = pidl as *mut c_void;
@@ -414,26 +414,26 @@ pub fn pick(owner: HWND, what: Pick) -> Option<String> {
         let (title, filter): (&str, Option<(&str, String)>) = match what {
             Pick::File => {
                 opts |= FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_ALLNONSTORAGEITEMS;
-                ("Ярлык: программа или файл", None)
+                (crate::lang::tr("Ярлык: программа или файл"), None)
             }
             Pick::Folder => {
                 opts |= FOS_PICKFOLDERS | FOS_ALLNONSTORAGEITEMS;
-                ("Папка, которая откроется как меню", None)
+                (crate::lang::tr("Папка, которая откроется как меню"), None)
             }
             Pick::Image => {
                 opts |= FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS;
-                ("Картинка для ярлыка", Some(("Картинки и значки", crate::images::FILTER.to_string())))
+                (crate::lang::tr("Картинка для ярлыка"), Some((crate::lang::tr("Картинки и значки"), crate::images::FILTER.to_string())))
             }
             Pick::Layout => {
                 opts |= FOS_FILEMUSTEXIST;
-                ("Раскладка Best Start", Some(("Раскладка (*.toml)", "*.toml".to_string())))
+                (crate::lang::tr("Раскладка Best Start"), Some((crate::lang::tr("Раскладка (*.toml)"), "*.toml".to_string())))
             }
         };
         let _ = d.SetOptions(opts);
         let _ = d.SetTitle(&HSTRING::from(title));
         let spec_store;
         if let Some((name, spec)) = &filter {
-            spec_store = (wide(name), wide(spec), wide("Все файлы"), wide("*.*"));
+            spec_store = (wide(name), wide(spec), wide(crate::lang::tr("Все файлы")), wide("*.*"));
             let specs = [
                 COMDLG_FILTERSPEC { pszName: PCWSTR(spec_store.0.as_ptr()), pszSpec: PCWSTR(spec_store.1.as_ptr()) },
                 COMDLG_FILTERSPEC { pszName: PCWSTR(spec_store.2.as_ptr()), pszSpec: PCWSTR(spec_store.3.as_ptr()) },
@@ -450,10 +450,10 @@ pub fn pick(owner: HWND, what: Pick) -> Option<String> {
 pub fn save_as(owner: HWND, default_name: &str) -> Option<String> {
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let _ = d.SetTitle(w!("Сохранить раскладку"));
+        let _ = d.SetTitle(&HSTRING::from(crate::lang::tr("Сохранить в файл")));
         let _ = d.SetFileName(&HSTRING::from(default_name));
         let _ = d.SetDefaultExtension(w!("toml"));
-        let (n, s) = (wide("Раскладка (*.toml)"), wide("*.toml"));
+        let (n, s) = (wide(crate::lang::tr("Раскладка (*.toml)")), wide("*.toml"));
         let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(s.as_ptr()) }]);
         d.Show(Some(owner)).ok()?;
         let item = d.GetResult().ok()?;
