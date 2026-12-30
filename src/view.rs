@@ -273,7 +273,7 @@ impl App {
             if self.list_geo(src).is_some() {
                 for (c, cell, _) in self.alphabet_cells(src) {
                     p.fill_round(cell, self.radius().min(cell.h() / 2.0), th.panel);
-                    p.text(&c.to_string(), cell, &Text::new(18.0, th.accent).center().bold(true));
+                    p.text(&c.to_string(), cell, &Text::new(18.0, accent_text(&th)).center().bold(true));
                 }
             }
         }
@@ -604,7 +604,7 @@ impl App {
                 let text_r = Rect { l: icon.r + 10.0, r: r.r - 6.0, ..r };
                 match e {
                     Entry::Header(c) => {
-                        p.text(&c.to_string(), Rect { l: r.l + 8.0, ..r }, &Text::new(13.0, th.accent).bold(true));
+                        p.text(&c.to_string(), Rect { l: r.l + 8.0, ..r }, &Text::new(13.0, accent_text(th)).bold(true));
                         p.line(r.l + 30.0, r.t + r.h() / 2.0, r.r - 6.0, r.t + r.h() / 2.0, th.line, 1.0);
                     }
                     Entry::App(a) => {
@@ -658,6 +658,12 @@ pub fn mix(a: Color, b: Color, k: f32) -> Color {
 }
 
 /// Цвет текста на кнопке цвета акцента: тёмный на светлом акценте, светлый на тёмном.
+/// Акцент как цвет текста на фоне меню; если он почти сливается с фоном — обычный цвет текста.
+pub fn accent_text(th: &Theme) -> Color {
+    let l = |c: Color| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    if (l(th.accent) - l(th.bg)).abs() < 0.25 { th.text } else { th.accent }
+}
+
 pub fn on_accent(th: &Theme) -> Color {
     let l = 0.2126 * th.accent[0] + 0.7152 * th.accent[1] + 0.0722 * th.accent[2];
     if l > 0.5 { [0.04, 0.07, 0.13, 1.0] } else { [1.0, 1.0, 1.0, 1.0] }

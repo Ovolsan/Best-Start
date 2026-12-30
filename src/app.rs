@@ -141,7 +141,6 @@ pub enum InputFor {
 
 enum Popup {
     Menu { pt: POINT, items: Vec<M>, ctx: Ctx },
-    Folder { pt: POINT, target: String },
     Pick { what: PickFor },
     Export,
 }
@@ -174,7 +173,7 @@ pub struct App {
     pub(crate) apps_loading: bool,
     apps_time: Option<Instant>,
     pub(crate) names: RefCell<HashMap<String, String>>,
-    visible: bool,
+    pub(crate) visible: bool,
     pub(crate) page: usize,
     pub(crate) scale: f32,
     size_px: (i32, i32),
@@ -192,6 +191,7 @@ pub struct App {
     pub(crate) undo: Vec<Layout>,
     pub(crate) input: Option<Input>,
     pub(crate) picker: Option<crate::picker::Picker>,
+    pub(crate) folder: Option<crate::folderview::FolderView>,
     pub(crate) toast: Option<(String, Instant)>,
     popup: Option<Popup>,
     pub(crate) modal: u32,
@@ -206,7 +206,9 @@ pub struct App {
     /// «Не закрывать после запуска»: до этого времени меню возвращает себе фокус у только что запущенной программы.
     keep_until: Option<Instant>,
     /// Закрыть ли меню после этого запуска: правило ярлыка, группы или списка, с которого запускают.
-    close_hint: Option<bool>,
+    pub(crate) close_hint: Option<bool>,
+    /// Панели задач, поднятые над игрой на весь экран, пока открыто меню.
+    raised_bars: Vec<isize>,
     /// Окна, у которых фокус уже забирали (по одному разу на окно).
     reclaimed: Vec<isize>,
     /// После замены открывшегося обычного «Пуска» наш же Esc не должен закрыть меню.
@@ -242,6 +244,10 @@ pub fn run(dir: PathBuf, edit: bool) -> windows::core::Result<()> {
         }
         let wc2 = WNDCLASSEXW { lpfnWndProc: Some(crate::settings::wnd_proc), lpszClassName: crate::settings::CLASS, ..wc };
         if RegisterClassExW(&wc2) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let wc3 = WNDCLASSEXW { lpfnWndProc: Some(crate::folderview::wnd_proc), lpszClassName: crate::folderview::CLASS, ..wc };
+        if RegisterClassExW(&wc3) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
@@ -315,6 +321,7 @@ impl App {
             kb: 0,
             scroll: HashMap::new(),
             undo: Vec::new(),
+            folder: None,
             picker: None,
             input: None,
             toast: None,
@@ -329,6 +336,7 @@ impl App {
             ptr_screen: POINT::default(),
             keep_until: None,
             close_hint: None,
+            raised_bars: Vec::new(),
             reclaimed: Vec::new(),
             ignore_esc_until: None,
         };
@@ -514,6 +522,10 @@ impl App {
         // Окно показываем невидимым, рисуем кадр и только потом открываем глазу:
         // первый же видимый кадр — готовое меню, а не пустой серый прямоугольник.
         self.visible = true;
+        // Поверх игры на весь экран — показываем и панель задач, как обычный «Пуск».
+        if self.raised_bars.is_empty() {
+            self.raised_bars = winutil::raise_taskbars();
+        }
         winutil::cloak(self.hwnd, true);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -543,8 +555,11 @@ impl App {
             winutil::drop_topmost(self.hwnd);
         }
         self.picker_cancel();
+        self.close_folder_quiet();
         self.close_panel();
         self.visible = false;
+        let bars = std::mem::take(&mut self.raised_bars);
+        winutil::lower_taskbars(&bars);
         self.input = None;
         self.press = None;
         self.hidden_at = Some(Instant::now());
@@ -1205,7 +1220,7 @@ impl App {
         config::save_state(&self.dir, &self.state);
     }
 
-    fn launched(&mut self, res: Result<(), String>) {
+    pub(crate) fn launched(&mut self, res: Result<(), String>) {
         match res {
             Ok(()) => {
                 let close = self.close_hint.take().unwrap_or(self.layout.settings.close_after_launch);
@@ -1228,27 +1243,9 @@ impl App {
         }
     }
 
-    /// Вид меню папок: свой размер шрифта из настроек и цвета меню.
-    fn folder_look(&self) -> menus::Look {
-        let s = &self.layout.settings;
-        let th = self.th();
-        let c = |v: [f32; 4]| {
-            let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
-            b(v[0]) | (b(v[1]) << 8) | (b(v[2]) << 16)
-        };
-        menus::Look {
-            font_px: if s.folder_font > 0.0 { (s.folder_font * self.scale).round() as i32 } else { 0 },
-            family: s.font.clone(),
-            bg: c(th.panel),
-            text: c(th.text),
-            muted: c(th.muted),
-            hover: c(th.active),
-        }
-    }
-
     /// Закрывать ли меню после запуска с ярлыка `i`: его правило, иначе правило самой маленькой группы
     /// вокруг него, иначе настройка.
-    fn close_rule(&self, i: usize) -> bool {
+    pub(crate) fn close_rule(&self, i: usize) -> bool {
         let items = self.items();
         let Some(it) = items.get(i) else { return self.layout.settings.close_after_launch };
         if let Some(c) = it.close {
@@ -1304,7 +1301,8 @@ impl App {
                 }
                 FolderOpen::Menu => {
                     let pt = self.to_screen(it.x, it.y + it.h);
-                    self.popup(Popup::Folder { pt, target: path });
+                    self.close_hint = None;
+                    self.open_folder(pt, &path, Some(i));
                 }
             },
             Kind::System { action } => self.system(action, Some(&it)),
@@ -2412,14 +2410,6 @@ fn run_popup(hwnd: HWND) {
                 a.popup_choice(ctx, choice);
             });
         }
-        Popup::Folder { pt, target } => {
-            let look = with_app(|a| a.folder_look()).unwrap_or_default();
-            let choice = menus::track_folder(hwnd, pt, &target, icon_px, hidden, look);
-            with_app(|a| {
-                a.modal -= 1;
-                a.popup_choice(Ctx::Empty(0.0, 0.0), choice);
-            });
-        }
         Popup::Pick { what } => {
             let kind = match what {
                 PickFor::Shortcut(..) => Pick::File,
@@ -2474,18 +2464,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             run_popup(hwnd);
             return LRESULT(0);
         }
-        WM_MEASUREITEM => {
-            let m = unsafe { &mut *(lp.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT) };
-            if menus::on_measure(m) {
-                return LRESULT(1);
-            }
-        }
-        WM_DRAWITEM => {
-            let d = unsafe { &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
-            if menus::on_draw(d) {
-                return LRESULT(1);
-            }
-        }
         WM_INITMENUPOPUP => {
             menus::on_init_popup(HMENU(wp.0 as *mut _));
             return LRESULT(0);
@@ -2524,7 +2502,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let to = HWND(lp.0 as *mut _);
                 let done = with_app(|a| {
                     // Фокус ушёл в окно настроек — меню остаётся.
-                    if a.panel.as_ref().is_some_and(|p| p.hwnd == to) {
+                    if a.panel.as_ref().is_some_and(|p| p.hwnd == to) || a.folder.as_ref().is_some_and(|f| f.hwnd == to) {
                         return;
                     }
                     // В режиме правки меню не закрывается: можно перетаскивать файлы из Проводника.
@@ -2544,7 +2522,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_APP_DEACTIVATE => {
             let busy = with_app(|a| {
                 let fg = unsafe { GetForegroundWindow() };
-                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && fg != hwnd && a.panel.as_ref().is_none_or(|p| p.hwnd != fg) {
+                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && fg != hwnd && a.panel.as_ref().is_none_or(|p| p.hwnd != fg) && a.folder.as_ref().is_none_or(|f| f.hwnd != fg) {
                     a.hide();
                 }
             });

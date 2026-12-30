@@ -5,6 +5,7 @@
 mod app;
 mod config;
 mod field;
+mod folderview;
 mod geom;
 mod gfx;
 mod hooks;

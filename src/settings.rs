@@ -85,7 +85,7 @@ pub struct Panel {
 }
 
 /// Переключатели «Поведение»: подпись и поле настроек.
-const TOGGLES: [&str; 10] = [
+const TOGGLES: [&str; 11] = [
     "Закрывать меню после запуска программы",
     "Набор текста — сразу поиск",
     "Enter без результатов — выполнить как команду",
@@ -96,6 +96,7 @@ const TOGGLES: [&str; 10] = [
     "Перехват кнопки «Пуск» без мода и подмена обычного «Пуска»",
     "Значок в трее",
     "Запускать вместе с Windows",
+    "С правами администратора — открывается и над играми, запущенными от администратора",
 ];
 
 impl App {
@@ -111,7 +112,8 @@ impl App {
             6 => s.catch_win_key,
             7 => s.catch_start_button,
             8 => s.tray_icon,
-            _ => winutil::autostart_enabled(),
+            10 => winutil::admin_task(false),
+            _ => winutil::autostart_enabled() || winutil::admin_task(false),
         }
     }
 
@@ -126,6 +128,7 @@ impl App {
         let th = self.th();
         winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
         let font = Field::new(String::new());
+        winutil::admin_task(true);
         let accent = Field::new(self.layout.theme.accent.clone());
         self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, focus: None });
         self.place_panel();
@@ -257,8 +260,8 @@ impl App {
         }
         y += 6.0;
         stepper(&mut v, &mut y, "Размер подписей", format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
-        let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "Как в Windows".into() };
-        stepper(&mut v, &mut y, "Шрифт в меню папок", ff, Id::FolderFont(-1), Id::FolderFont(1));
+        let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "13".into() };
+        stepper(&mut v, &mut y, "Шрифт в папках-меню", ff, Id::FolderFont(-1), Id::FolderFont(1));
         stepper(&mut v, &mut y, "Отступ между плитками", format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
 
         header(&mut v, &mut y, "Меню");
@@ -277,6 +280,10 @@ impl App {
         for (k, t) in TOGGLES.iter().enumerate() {
             push(&mut v, Rect::xywh(PAD, y, inner, ROW), Kind::Toggle((*t).into(), self.toggle_value(k)), Some(Id::Toggle(k)));
             y += ROW;
+        }
+        if winutil::elevated() {
+            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Сейчас Best Start работает с правами администратора. Программы из меню запускаются без них, как из обычного «Пуска».".into()), None);
+            y += 44.0;
         }
         let mod_line = if hooks::mod_active() { "Мод Windhawk работает: «Пуск» перехватывается без мелькания" } else { "Мод Windhawk не найден: работает свой перехват (README)" };
         push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label(mod_line.into()), None);
@@ -308,7 +315,7 @@ impl App {
                 }
                 let hover = c.id.is_some() && c.id == p.hover;
                 match &c.kind {
-                    Kind::Header(s) => g.text(s, r, &Text::new(if c.r.t < PAD + 1.0 { 16.0 } else { 13.0 }, if c.r.t < PAD + 1.0 { th.text } else { th.accent }).bold(true)),
+                    Kind::Header(s) => g.text(s, r, &Text::new(if c.r.t < PAD + 1.0 { 16.0 } else { 13.0 }, if c.r.t < PAD + 1.0 { th.text } else { crate::view::accent_text(&th) }).bold(true)),
                     Kind::Label(s) => g.text(s, r, &Text::new(12.0, th.muted).wrap(true)),
                     Kind::Value(s) => g.text(s, r, &Text::new(13.0, th.text).center()),
                     Kind::Button(s, on) => {
@@ -653,12 +660,8 @@ impl App {
             }
             Id::Palette(k) => self.open_picker(if k == 0 { crate::picker::ColorFor::Accent } else { crate::picker::ColorFor::MenuBg }),
             Id::FolderFont(d) => self.change(|a| {
-                let v = a.layout.settings.folder_font;
-                a.layout.settings.folder_font = match (v, d) {
-                    (v, d) if v <= 0.0 && d > 0 => 9.0,
-                    (v, d) if v <= 9.0 && d < 0 => 0.0,
-                    (v, d) => (v + d as f32).clamp(0.0, 32.0),
-                };
+                let v = if a.layout.settings.folder_font > 0.0 { a.layout.settings.folder_font } else { 13.0 };
+                a.layout.settings.folder_font = (v + d as f32).clamp(9.0, 32.0);
             }),
             Id::TileGap(d) => self.change(|a| {
                 let v = a.tile_gap();
@@ -690,8 +693,24 @@ impl App {
             Id::Place(k) => self.change(|a| a.layout.settings.place = [Place::Start, Place::Center, Place::Cursor][k]),
             Id::Margin(d) => self.change(|a| a.layout.settings.margin = step(a.layout.settings.margin, d, 4.0, 0.0, 200.0)),
             Id::Toggle(9) => {
+                if winutil::admin_task(false) {
+                    return self.toast("Best Start запускается при входе с правами администратора. Чтобы убрать автозапуск, выключите права администратора.");
+                }
                 if let Err(e) = winutil::set_autostart(!winutil::autostart_enabled()) {
                     self.toast(&format!("Автозапуск: {e}"));
+                }
+            }
+            Id::Toggle(10) => {
+                let on = !winutil::admin_task(false);
+                match winutil::set_admin_mode(on) {
+                    // Перезапуск без прав уже запущен: закрываемся.
+                    Ok(true) => {
+                        self.hide();
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    Ok(false) if on => self.toast("Разрешите запуск в окне Windows: Best Start перезапустится с правами администратора"),
+                    Ok(false) => self.toast("Права администратора выключены"),
+                    Err(e) => self.toast(&format!("Не вышло: {e}")),
                 }
             }
             Id::Toggle(k) => self.change(|a| {

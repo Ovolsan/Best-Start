@@ -180,11 +180,36 @@ pub fn launch(owner: HWND, target: &str, args: &str, workdir: &str, admin: bool)
     launch_ex(owner, target, args, workdir, admin, false)
 }
 
+/// Запуск от имени обычного пользователя, когда сам Best Start работает с правами администратора:
+/// файл открывает Проводник (он без прав) — как из обычного «Пуска». Иначе игры и программы
+/// унаследовали бы права администратора.
+pub fn run_as_user(file: &str, args: &str, dir: &str, show: i32) -> Result<(), String> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).map_err(|e| e.message())?;
+        let (loc, root) = (VARIANT::from(CSIDL_DESKTOP as i32), VARIANT::default());
+        let mut hwnd = 0i32;
+        let disp = windows.FindWindowSW(&loc, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH).map_err(|e| e.message())?;
+        let sp: IServiceProvider = disp.cast().map_err(|e| e.message())?;
+        let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).map_err(|e| e.message())?;
+        let view = browser.QueryActiveShellView().map_err(|e| e.message())?;
+        let bg: windows::Win32::System::Com::IDispatch = view.GetItemObject(SVGIO_BACKGROUND).map_err(|e| e.message())?;
+        let folder_view: IShellFolderViewDual = bg.cast().map_err(|e| e.message())?;
+        let app: IShellDispatch2 = folder_view.Application().map_err(|e| e.message())?.cast().map_err(|e| e.message())?;
+        let v = |t: &str| if t.is_empty() { VARIANT::default() } else { VARIANT::from(BSTR::from(t)) };
+        app.ShellExecute(&BSTR::from(file), &v(args), &v(dir), &VARIANT::default(), &VARIANT::from(show)).map_err(|e| e.message())
+    }
+}
+
 /// `quiet` — без окна ошибки Windows (ошибку покажет само меню).
 fn launch_ex(owner: HWND, target: &str, args: &str, workdir: &str, admin: bool, quiet: bool) -> Result<(), String> {
     let target_x = crate::config::expand_env(target.trim());
     let args = crate::config::expand_env(args);
     let workdir = crate::config::expand_env(workdir);
+    if !admin && crate::winutil::elevated() && run_as_user(&target_x, &args, &workdir, SW_SHOWNORMAL.0).is_ok() {
+        return Ok(());
+    }
     let verb = if admin { w!("runas") } else { PCWSTR::null() };
     let plain = !target_x.to_lowercase().starts_with("shell:") && !target_x.starts_with("::");
     let mut info = SHELLEXECUTEINFOW {
@@ -223,6 +248,12 @@ fn launch_ex(owner: HWND, target: &str, args: &str, workdir: &str, admin: bool, 
 
 /// Запуск объекта оболочки напрямую (из папки-меню): работает и для виртуальных и облачных папок.
 pub fn launch_item(owner: HWND, item: &IShellItem) -> Result<(), String> {
+    if crate::winutil::elevated() {
+        let name = display_name(item, SIGDN_DESKTOPABSOLUTEPARSING);
+        if !name.is_empty() && run_as_user(&name, "", "", SW_SHOWNORMAL.0).is_ok() {
+            return Ok(());
+        }
+    }
     unsafe {
         let pidl = SHGetIDListFromObject(item).map_err(|e| e.message())?;
         let mut info = SHELLEXECUTEINFOW {

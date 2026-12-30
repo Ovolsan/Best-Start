@@ -380,3 +380,202 @@ fn copy(dst: &mut [u16], s: &str) {
     dst[..units.len()].copy_from_slice(&units);
     dst[units.len()] = 0;
 }
+
+// --- Права администратора -------------------------------------------------------------------
+
+/// Best Start запущен с правами администратора.
+pub fn elevated() -> bool {
+    use std::sync::OnceLock;
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| unsafe {
+        use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && e.TokenIsElevated != 0
+    })
+}
+
+/// Имя задачи планировщика, которая запускает Best Start с правами администратора при входе в Windows.
+const TASK: &str = "Best Start";
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Есть ли задача запуска с правами администратора (запоминается: проверка запускает schtasks).
+pub fn admin_task(refresh: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(2);
+    if refresh || STATE.load(Ordering::Relaxed) == 2 {
+        let ok = std::process::Command::new("schtasks.exe").args(["/Query", "/TN", TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
+        STATE.store(ok as u8, Ordering::Relaxed);
+    }
+    STATE.load(Ordering::Relaxed) == 1
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Описание задачи: при входе этого пользователя, с наивысшими правами, без ограничения по времени
+/// и без остановки от батареи (у задач по умолчанию — 3 дня и «только от сети»).
+fn task_xml(exe: &std::path::Path) -> String {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => String::new(),
+    };
+    let dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let user = xml_escape(&user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Best Start с правами администратора при входе в Windows: меню открывается и над играми и программами, запущенными от имени администратора.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
+</Task>
+"#,
+        exe = xml_escape(&exe.display().to_string()),
+        dir = xml_escape(&dir),
+    )
+}
+
+/// Команда в окне консоли с правами администратора (Windows один раз спросит разрешение).
+fn run_elevated_cmd(cmd: &str) -> Result<(), String> {
+    let params: Vec<u16> = format!("/c {cmd}").encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: w!("cmd.exe"),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|e| e.message())?;
+        // Ждём, пока команда выполнится (при включении она закроет и этот экземпляр).
+        if !info.hProcess.is_invalid() {
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 15_000);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
+}
+
+/// Включить: задача в планировщике, обычный автозапуск убрать, Best Start перезапустить уже с правами.
+/// Выключить: задачу удалить, вернуть обычный автозапуск и перезапуститься без прав.
+/// Возвращает `true`, если Best Start сейчас перезапустится (и этот экземпляр надо закрыть).
+pub fn set_admin_mode(on: bool) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if on {
+        let path = std::env::temp_dir().join("BestStart-task.xml");
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in task_xml(&exe).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        let cmd = format!(
+            "schtasks /Create /F /TN \"{TASK}\" /XML \"{}\" && (reg delete \"HKCU\\{}\" /v \"Best Start\" /f >nul 2>&1 & taskkill /f /im BestStart.exe >nul 2>&1 & schtasks /Run /TN \"{TASK}\")",
+            path.display(),
+            r"Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        run_elevated_cmd(&cmd)?;
+        admin_task(true);
+        Ok(false)
+    } else {
+        run_elevated_cmd(&format!("schtasks /Delete /F /TN \"{TASK}\""))?;
+        set_autostart(true)?;
+        admin_task(true);
+        if elevated() {
+            // Перезапуск без прав: через Проводник, после того как этот экземпляр закроется.
+            let start = format!("/c timeout /t 2 /nobreak >nul & start \"\" \"{}\"", exe.display());
+            crate::shell::run_as_user("cmd.exe", &start, "", SW_HIDE.0)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+// --- Панель задач над полноэкранной игрой ---------------------------------------------------
+
+/// Окно занимает весь свой монитор (игра, видео на весь экран): панель задач под ним спрятана.
+fn fullscreen(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let class = class_of(hwnd);
+    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return false;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+/// Если на экране игра на весь экран, панель задач на её мониторе поднимаем наверх, как это делает
+/// обычный «Пуск». Возвращает поднятые панели, чтобы потом вернуть их на место.
+pub fn raise_taskbars() -> Vec<isize> {
+    let fg = unsafe { GetForegroundWindow() };
+    if !fullscreen(fg) {
+        return Vec::new();
+    }
+    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    let mut out = Vec::new();
+    unsafe {
+        let mut bars = Vec::new();
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            bars.push(h);
+        }
+        let mut after = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
+            bars.push(h);
+            after = Some(h);
+        }
+        for bar in bars {
+            if MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == mon {
+                let _ = SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                out.push(bar.0 as isize);
+            }
+        }
+    }
+    out
+}
+
+/// Меню закрылось: панели, поднятые над игрой, — обратно (игра снова закроет их, как было).
+pub fn lower_taskbars(bars: &[isize]) {
+    for &b in bars {
+        unsafe {
+            let _ = SetWindowPos(HWND(b as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
