@@ -304,7 +304,6 @@ impl App {
             p.stroke_round(r, self.radius(), th.line, 1.0);
             p.text(msg, r.inset(6.0), &t);
         }
-        self.paint_picker(p);
         if let Some(inp) = &self.input {
             p.fill(full, [0.0, 0.0, 0.0, 0.55]);
             let rad = self.radius();

@@ -282,6 +282,11 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         if RegisterClassExW(&wc3) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        let wc4 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::wnd_proc), lpszClassName: crate::picker::CLASS, ..wc };
+        let wc5 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::drop_proc), lpszClassName: crate::picker::DROP_CLASS, hCursor: LoadCursorW(None, IDC_CROSS)?, ..wc };
+        if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
@@ -847,9 +852,6 @@ impl App {
             }
         }
         let mouse = kind == PT_MOUSE;
-        if self.picker.is_some() {
-            return self.picker_down(x, y, mouse);
-        }
         if self.input.is_some() {
             let (frame, field, ok, cancel) = self.input_rects();
             if ok.contains(x, y) {
@@ -975,9 +977,6 @@ impl App {
     }
 
     fn moved(&mut self, id: u32, flags: u32, x: f32, y: f32) {
-        if self.picker.is_some() {
-            return self.picker_move(x, y);
-        }
         let Some(press) = &self.press else {
             // Мышь или перо над меню без нажатия — подсветка.
             if flags & PF_INCONTACT == 0 && !self.edit {
@@ -1151,9 +1150,6 @@ impl App {
     }
 
     fn up(&mut self, id: u32, flags: u32, x: f32, y: f32) {
-        if self.picker.is_some() {
-            return self.picker_up();
-        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD);
             let _ = ReleaseCapture();
@@ -1425,9 +1421,6 @@ impl App {
 
     fn key(&mut self, vk: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        if self.picker.is_some() {
-            return self.picker_key(vk, ctrl);
-        }
         if let Some(inp) = &mut self.input {
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE => self.input = None,
@@ -1521,9 +1514,6 @@ impl App {
         }
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
-        if self.picker.is_some() {
-            return self.picker_char(s);
-        }
         if let Some(inp) = &mut self.input {
             inp.field.insert(s);
             self.render();
@@ -2534,7 +2524,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let to = HWND(lp.0 as *mut _);
                 let done = with_app(|a| {
                     // Фокус ушёл в окно настроек — меню остаётся.
-                    if a.panel.as_ref().is_some_and(|p| p.hwnd == to) || a.folder.as_ref().is_some_and(|f| f.hwnd == to) {
+                    if a.ours(to) {
                         return;
                     }
                     // В режиме правки меню не закрывается: можно перетаскивать файлы из Проводника.
@@ -2554,7 +2544,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_APP_DEACTIVATE => {
             let busy = with_app(|a| {
                 let fg = unsafe { GetForegroundWindow() };
-                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && fg != hwnd && a.panel.as_ref().is_none_or(|p| p.hwnd != fg) && a.folder.as_ref().is_none_or(|f| f.hwnd != fg) {
+                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && !a.ours(fg) {
                     a.hide();
                 }
             });

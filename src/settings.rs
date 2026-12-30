@@ -15,7 +15,37 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 pub const CLASS: PCWSTR = w!("BestStart.Settings");
-const W: f32 = 380.0;
+/// Ширина окна, полоса разделов слева, где начинаются и кончаются настройки, высота верхней полосы.
+const W: f32 = 600.0;
+const NAV: f32 = 180.0;
+const CL: f32 = NAV + 12.0;
+const CR: f32 = W - 16.0;
+const TOP: f32 = 56.0;
+
+/// Разделы настроек.
+const CATS: [&str; 7] = ["Оформление", "Цвета и фон", "Шрифт и подписи", "Меню", "Поведение", "Windows и права", "Раскладка"];
+
+/// Слова для поиска у переключателей (в том же порядке, что TOGGLES).
+const TOGGLE_WORDS: [&str; 10] = [
+    "закрывать запуск программа после",
+    "поиск набор текст печатать",
+    "enter команда выполнить поиск",
+    "частые программы поиск порядок",
+    "скрытые файлы папки",
+    "экранная клавиатура касание сенсор поле ввода",
+    "клавиша win клавиатура перехват",
+    "кнопка пуск мышь перехват мод",
+    "трей значок",
+    "автозапуск запускать windows вход",
+];
+
+struct Block {
+    cat: usize,
+    title: String,
+    words: String,
+    ctls: Vec<Ctl>,
+    h: f32,
+}
 const PAD: f32 = 16.0;
 const ROW: f32 = 34.0;
 
@@ -48,6 +78,8 @@ enum Id {
     Margin(i32),
     Toggle(usize),
     Elevate,
+    Cat(usize),
+    SearchField,
     Export,
     Import,
     Folder,
@@ -59,6 +91,8 @@ enum Kind {
     /// Кнопка: текст, выбрана ли.
     Button(String, bool),
     Toggle(String, bool),
+    /// Раздел слева: название, открыт ли.
+    Nav(String, bool),
     Swatch(String, bool),
     Field,
     Font(String, bool),
@@ -69,6 +103,8 @@ struct Ctl {
     r: Rect,
     kind: Kind,
     id: Option<Id>,
+    /// Не прокручивается: верхняя полоса и разделы.
+    fixed: bool,
 }
 
 pub struct Panel {
@@ -82,7 +118,20 @@ pub struct Panel {
     press: Option<(u32, f32, f32, bool, Option<Id>)>,
     font: Field,
     accent: Field,
+    search: Field,
+    /// Открытый раздел.
+    cat: usize,
     focus: Option<Id>,
+}
+
+impl Panel {
+    fn field_mut(&mut self, id: Id) -> &mut Field {
+        match id {
+            Id::FontField => &mut self.font,
+            Id::SearchField => &mut self.search,
+            _ => &mut self.accent,
+        }
+    }
 }
 
 /// Переключатели «Поведение»: подпись и поле настроек.
@@ -122,13 +171,13 @@ impl App {
             return;
         }
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
-        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — настройки"), WS_POPUP, 0, 0, 380, 600, Some(self.hwnd), None, hinst, None) };
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — настройки"), WS_POPUP, 0, 0, 600, 600, Some(self.hwnd), None, hinst, None) };
         let Ok(hwnd) = hwnd else { return };
         let th = self.th();
         winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
         let font = Field::new(String::new());
         let accent = Field::new(self.layout.theme.accent.clone());
-        self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, focus: None });
+        self.panel = Some(Panel { hwnd, target: None, scale: self.scale, size: (0, 0), scroll: 0.0, hover: None, press: None, font, accent, search: Field::new(String::new()), cat: 0, focus: None });
         self.place_panel();
         // Как и меню: окно открывается уже нарисованным.
         winutil::cloak(hwnd, true);
@@ -180,120 +229,194 @@ impl App {
         }
     }
 
+    /// Раскладка окна: сверху поиск, слева разделы, справа настройки раздела (или найденное).
+    /// Возвращает элементы и высоту прокручиваемой части.
     fn panel_layout(&self, p: &Panel) -> (Vec<Ctl>, f32) {
         let s = &self.layout.settings;
+        let inner = CR - CL;
+        let blocks = self.panel_blocks(p);
         let mut v: Vec<Ctl> = Vec::new();
-        let mut y = PAD;
-        let inner = W - 2.0 * PAD;
-        let push = |v: &mut Vec<Ctl>, r: Rect, kind: Kind, id: Option<Id>| v.push(Ctl { r, kind, id });
-        push(&mut v, Rect::xywh(PAD, y, inner - 40.0, 28.0), Kind::Header("Настройки".into()), None);
-        push(&mut v, Rect::xywh(W - PAD - 32.0, y - 2.0, 32.0, 32.0), Kind::Button("\u{E711}".into(), false), Some(Id::Close));
-        y += 40.0;
+        // Неподвижная часть: заголовок, поиск, закрыть, разделы.
+        let fixed = |v: &mut Vec<Ctl>, r: Rect, kind: Kind, id: Option<Id>| v.push(Ctl { r, kind, id, fixed: true });
+        fixed(&mut v, Rect::xywh(PAD, PAD, NAV - PAD, 28.0), Kind::Header("Настройки".into()), None);
+        fixed(&mut v, Rect::xywh(CL, PAD - 2.0, inner - 44.0, ROW), Kind::Field, Some(Id::SearchField));
+        fixed(&mut v, Rect::xywh(CR - 34.0, PAD - 2.0, 34.0, ROW), Kind::Button("\u{E711}".into(), false), Some(Id::Close));
+        let searching = !p.search.text.trim().is_empty();
+        for (k, name) in CATS.iter().enumerate() {
+            fixed(&mut v, Rect::xywh(8.0, TOP + 4.0 + k as f32 * 40.0, NAV - 16.0, 36.0), Kind::Nav((*name).into(), !searching && p.cat == k), Some(Id::Cat(k)));
+        }
+        // Прокручиваемая часть.
+        let q = p.search.text.trim().to_lowercase();
+        let mut y = TOP + 8.0;
+        let mut last_cat = usize::MAX;
+        let mut found = 0;
+        for b in blocks {
+            let show = if searching { b.cat != usize::MAX && (b.title.to_lowercase().contains(&q) || b.words.to_lowercase().contains(&q)) } else { b.cat == p.cat };
+            if !show {
+                continue;
+            }
+            found += 1;
+            if searching && b.cat != last_cat {
+                v.push(Ctl { r: Rect::xywh(CL, y, inner, 22.0), kind: Kind::Label(format!("Раздел «{}»", CATS[b.cat])), id: None, fixed: false });
+                y += 24.0;
+            }
+            last_cat = b.cat;
+            for mut c in b.ctls {
+                c.r = c.r.offset(0.0, y);
+                v.push(c);
+            }
+            y += b.h;
+        }
+        if searching && found == 0 {
+            v.push(Ctl { r: Rect::xywh(CL, y, inner, 40.0), kind: Kind::Label("Ничего не нашлось. Попробуйте другое слово: «шрифт», «фон», «клавиша», «размер»…".into()), id: None, fixed: false });
+            y += 44.0;
+        }
+        let _ = s;
+        (v, y + PAD)
+    }
 
-        let header = |v: &mut Vec<Ctl>, y: &mut f32, t: &str| {
-            *y += 6.0;
-            v.push(Ctl { r: Rect::xywh(PAD, *y, inner, 24.0), kind: Kind::Header(t.into()), id: None });
-            *y += 28.0;
-        };
+    /// Все настройки — блоками: раздел, заголовок, слова для поиска и элементы (от y = 0).
+    fn panel_blocks(&self, p: &Panel) -> Vec<Block> {
+        let s = &self.layout.settings;
+        let inner = CR - CL;
+        let mut out: Vec<Block> = Vec::new();
+        let gfx = &self.gfx;
         // Кнопки, переносящиеся на новую строку, когда не влезают.
-        let buttons = |v: &mut Vec<Ctl>, y: &mut f32, gfx: &crate::gfx::Gfx, items: Vec<(String, bool, Id)>| {
+        let buttons = |v: &mut Vec<Ctl>, y: &mut f32, items: Vec<(String, bool, Id)>| {
             let t = Text::new(12.0, [0.0; 4]);
-            let mut x = PAD;
+            let mut x = CL;
             for (text, on, id) in items {
                 let w = gfx.text_width(&text, &t) + 24.0;
-                if x + w > W - PAD && x > PAD {
-                    x = PAD;
+                if x + w > CR && x > CL {
+                    x = CL;
                     *y += ROW + 6.0;
                 }
-                v.push(Ctl { r: Rect::xywh(x, *y, w, ROW - 4.0), kind: Kind::Button(text, on), id: Some(id) });
+                v.push(Ctl { r: Rect::xywh(x, *y, w, ROW - 4.0), kind: Kind::Button(text, on), id: Some(id), fixed: false });
                 x += w + 6.0;
             }
             *y += ROW + 4.0;
         };
         let stepper = |v: &mut Vec<Ctl>, y: &mut f32, label: &str, value: String, minus: Id, plus: Id| {
-            v.push(Ctl { r: Rect::xywh(PAD, *y, inner - 130.0, ROW), kind: Kind::Label(label.into()), id: None });
-            let x = W - PAD - 126.0;
-            v.push(Ctl { r: Rect::xywh(x, *y + 2.0, 34.0, ROW - 4.0), kind: Kind::Button("−".into(), false), id: Some(minus) });
-            v.push(Ctl { r: Rect::xywh(x + 38.0, *y, 50.0, ROW), kind: Kind::Value(value), id: None });
-            v.push(Ctl { r: Rect::xywh(x + 92.0, *y + 2.0, 34.0, ROW - 4.0), kind: Kind::Button("+".into(), false), id: Some(plus) });
+            v.push(Ctl { r: Rect::xywh(CL, *y, inner - 130.0, ROW), kind: Kind::Label(label.into()), id: None, fixed: false });
+            let x = CR - 126.0;
+            v.push(Ctl { r: Rect::xywh(x, *y + 2.0, 34.0, ROW - 4.0), kind: Kind::Button("−".into(), false), id: Some(minus), fixed: false });
+            v.push(Ctl { r: Rect::xywh(x + 38.0, *y, 50.0, ROW), kind: Kind::Value(value), id: None, fixed: false });
+            v.push(Ctl { r: Rect::xywh(x + 92.0, *y + 2.0, 34.0, ROW - 4.0), kind: Kind::Button("+".into(), false), id: Some(plus), fixed: false });
             *y += ROW + 4.0;
         };
-
-        header(&mut v, &mut y, "Шаблон оформления");
-        buttons(&mut v, &mut y, &self.gfx, Style::ALL.iter().enumerate().map(|(k, st)| (st.name().to_string(), s.style == *st, Id::Style(k))).collect());
-
-        header(&mut v, &mut y, "Цвет акцента");
+        let header = |v: &mut Vec<Ctl>, y: &mut f32, t: &str| {
+            v.push(Ctl { r: Rect::xywh(CL, *y, inner, 24.0), kind: Kind::Header(t.into()), id: None, fixed: false });
+            *y += 28.0;
+        };
+        let label = |v: &mut Vec<Ctl>, y: &mut f32, t: String, h: f32| {
+            v.push(Ctl { r: Rect::xywh(CL, *y, inner, h), kind: Kind::Label(t), id: None, fixed: false });
+            *y += h + 4.0;
+        };
+        let mut block = |cat: usize, title: &str, words: &str, f: &mut dyn FnMut(&mut Vec<Ctl>, &mut f32)| {
+            let mut v = Vec::new();
+            let mut y = 0.0;
+            f(&mut v, &mut y);
+            out.push(Block { cat, title: title.into(), words: words.into(), ctls: v, h: y + 8.0 });
+        };
         let sw = 30.0;
-        for (k, c) in SWATCHES.iter().enumerate() {
-            let on = self.layout.theme.accent.eq_ignore_ascii_case(c);
-            push(&mut v, Rect::xywh(PAD + k as f32 * (sw + 8.0), y, sw, sw), Kind::Swatch((*c).into(), on), Some(Id::Swatch(k)));
-        }
-        y += sw + 8.0;
-        push(&mut v, Rect::xywh(PAD, y, inner - 110.0, ROW), Kind::Field, Some(Id::AccentField));
-        push(&mut v, Rect::xywh(W - PAD - 102.0, y, 102.0, ROW), Kind::Button("Палитра…".into(), false), Some(Id::Palette(0)));
-        y += ROW + 6.0;
 
-        header(&mut v, &mut y, "Фон меню");
-        for (k, c) in BG_SWATCHES.iter().enumerate() {
-            let on = self.layout.theme.bg.eq_ignore_ascii_case(c);
-            push(&mut v, Rect::xywh(PAD + k as f32 * (sw + 8.0), y, sw, sw), Kind::Swatch((*c).into(), on), Some(Id::BgSwatch(k)));
-        }
-        y += sw + 8.0;
-        buttons(&mut v, &mut y, &self.gfx, vec![("Свой цвет…".into(), false, Id::Palette(1))]);
-        buttons(&mut v, &mut y, &self.gfx, vec![("Сплошной".into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), ("Размытый".into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
-        stepper(&mut v, &mut y, "Непрозрачность фона", format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
-        push(&mut v, Rect::xywh(PAD, y, inner, 34.0), Kind::Label("Прозрачен только фон, значки и подписи остаются чёткими. Размытие видно, когда непрозрачность ниже 100%.".into()), None);
-        y += 38.0;
-
-        header(&mut v, &mut y, "Шрифт");
-        push(&mut v, Rect::xywh(PAD, y, inner, 36.0), Kind::Label(format!("Сейчас: {}. Чтобы сменить, введите название в поле ниже — появятся подходящие шрифты.", s.font)), None);
-        y += 38.0;
-        push(&mut v, Rect::xywh(PAD, y, inner, ROW), Kind::Field, Some(Id::FontField));
-        y += ROW + 4.0;
-        // Подсказки — только шрифты, подходящие к набранному, каждый своим начертанием.
-        for (k, f) in self.font_matches(&p.font.text).into_iter().take(8) {
-            let on = f == s.font;
-            push(&mut v, Rect::xywh(PAD, y, inner, 30.0), Kind::Font(f, on), Some(Id::Font(k)));
-            y += 30.0;
-        }
-        y += 6.0;
-        stepper(&mut v, &mut y, "Размер подписей", format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
-        let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "13".into() };
-        stepper(&mut v, &mut y, "Шрифт в папках-меню", ff, Id::FolderFont(-1), Id::FolderFont(1));
-        stepper(&mut v, &mut y, "Отступ между плитками", format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
-
-        header(&mut v, &mut y, "Меню");
-        stepper(&mut v, &mut y, "Ширина", format!("{}", s.width), Id::Width(-1), Id::Width(1));
-        stepper(&mut v, &mut y, "Высота", format!("{}", s.height), Id::Height(-1), Id::Height(1));
-        push(&mut v, Rect::xywh(PAD, y, inner, 22.0), Kind::Label("Сетка при перетаскивании".into()), None);
-        y += 24.0;
-        buttons(&mut v, &mut y, &self.gfx, GRIDS.iter().enumerate().map(|(k, g)| (if *g == 0.0 { "Без сетки".to_string() } else { format!("{g}") }, (s.grid - g).abs() < 0.1, Id::Grid(k))).collect());
-        push(&mut v, Rect::xywh(PAD, y, inner, 22.0), Kind::Label("Где открывать".into()), None);
-        y += 24.0;
-        let places = [("У кнопки «Пуск»", Place::Start), ("По центру", Place::Center), ("У указателя", Place::Cursor)];
-        buttons(&mut v, &mut y, &self.gfx, places.iter().enumerate().map(|(k, (n, pl))| (n.to_string(), s.place == *pl, Id::Place(k))).collect());
-        stepper(&mut v, &mut y, "Отступ от краёв экрана", format!("{}", s.margin), Id::Margin(-1), Id::Margin(1));
-
-        header(&mut v, &mut y, "Поведение");
+        // 0 — Оформление.
+        block(0, "Шаблон оформления", "стиль windows 11 плитки скруглённые material md3 стекло metro цветные дизайн тема", &mut |v, y| {
+            header(v, y, "Шаблон оформления");
+            buttons(v, y, Style::ALL.iter().enumerate().map(|(k, st)| (st.name().to_string(), s.style == *st, Id::Style(k))).collect());
+        });
+        block(0, "Отступ между плитками", "воздух промежуток расстояние плитки зазор", &mut |v, y| {
+            stepper(v, y, "Отступ между плитками", format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
+        });
+        // 1 — Цвета и фон.
+        block(1, "Цвет акцента", "акцент цвет палитра пипетка код", &mut |v, y| {
+            header(v, y, "Цвет акцента");
+            for (k, c) in SWATCHES.iter().enumerate() {
+                let on = self.layout.theme.accent.eq_ignore_ascii_case(c);
+                v.push(Ctl { r: Rect::xywh(CL + k as f32 * (sw + 8.0), *y, sw, sw), kind: Kind::Swatch((*c).into(), on), id: Some(Id::Swatch(k)), fixed: false });
+            }
+            *y += sw + 8.0;
+            v.push(Ctl { r: Rect::xywh(CL, *y, inner - 110.0, ROW), kind: Kind::Field, id: Some(Id::AccentField), fixed: false });
+            v.push(Ctl { r: Rect::xywh(CR - 102.0, *y, 102.0, ROW), kind: Kind::Button("Палитра…".into(), false), id: Some(Id::Palette(0)), fixed: false });
+            *y += ROW + 6.0;
+        });
+        block(1, "Фон меню", "фон цвет размытие акрил прозрачность непрозрачность палитра пипетка стекло", &mut |v, y| {
+            header(v, y, "Фон меню");
+            for (k, c) in BG_SWATCHES.iter().enumerate() {
+                let on = self.layout.theme.bg.eq_ignore_ascii_case(c);
+                v.push(Ctl { r: Rect::xywh(CL + k as f32 * (sw + 8.0), *y, sw, sw), kind: Kind::Swatch((*c).into(), on), id: Some(Id::BgSwatch(k)), fixed: false });
+            }
+            *y += sw + 8.0;
+            buttons(v, y, vec![("Свой цвет…".into(), false, Id::Palette(1))]);
+            buttons(v, y, vec![("Сплошной".into(), s.backdrop == Backdrop::Solid, Id::Backdrop(false)), ("Размытый".into(), s.backdrop == Backdrop::Acrylic, Id::Backdrop(true))]);
+            stepper(v, y, "Непрозрачность фона", format!("{}%", (s.opacity as f32 / 2.55).round()), Id::Opacity(-1), Id::Opacity(1));
+            label(v, y, "Прозрачен только фон, значки и подписи остаются чёткими. Размытие видно, когда непрозрачность ниже 100%.".into(), 34.0);
+        });
+        // 2 — Шрифт и подписи.
+        block(2, "Шрифт", "шрифт начертание font", &mut |v, y| {
+            header(v, y, "Шрифт");
+            label(v, y, format!("Сейчас: {}. Чтобы сменить, введите название в поле ниже — появятся подходящие шрифты.", s.font), 36.0);
+            v.push(Ctl { r: Rect::xywh(CL, *y, inner, ROW), kind: Kind::Field, id: Some(Id::FontField), fixed: false });
+            *y += ROW + 4.0;
+            // Подсказки — только шрифты, подходящие к набранному, каждый своим начертанием.
+            for (k, f) in self.font_matches(&p.font.text).into_iter().take(8) {
+                let on = f == s.font;
+                v.push(Ctl { r: Rect::xywh(CL, *y, inner, 30.0), kind: Kind::Font(f, on), id: Some(Id::Font(k)), fixed: false });
+                *y += 30.0;
+            }
+        });
+        block(2, "Размер подписей", "подпись текст размер шрифта ярлык", &mut |v, y| {
+            stepper(v, y, "Размер подписей", format!("{}", s.label_size), Id::LabelSize(-1), Id::LabelSize(1));
+        });
+        block(2, "Шрифт в папках-меню", "папка меню шрифт размер строки", &mut |v, y| {
+            let ff = if s.folder_font > 0.0 { format!("{}", s.folder_font) } else { "13".into() };
+            stepper(v, y, "Шрифт в папках-меню", ff, Id::FolderFont(-1), Id::FolderFont(1));
+        });
+        // 3 — Меню.
+        block(3, "Размер меню", "ширина высота размер поле", &mut |v, y| {
+            header(v, y, "Размер и место");
+            stepper(v, y, "Ширина", format!("{}", s.width), Id::Width(-1), Id::Width(1));
+            stepper(v, y, "Высота", format!("{}", s.height), Id::Height(-1), Id::Height(1));
+        });
+        block(3, "Сетка при перетаскивании", "сетка шаг привязка перетаскивание", &mut |v, y| {
+            label(v, y, "Сетка при перетаскивании".into(), 20.0);
+            buttons(v, y, GRIDS.iter().enumerate().map(|(k, g)| (if *g == 0.0 { "Без сетки".to_string() } else { format!("{g}") }, (s.grid - g).abs() < 0.1, Id::Grid(k))).collect());
+        });
+        block(3, "Где открывать", "положение место центр указатель кнопка пуск", &mut |v, y| {
+            label(v, y, "Где открывать".into(), 20.0);
+            let places = [("У кнопки «Пуск»", Place::Start), ("По центру", Place::Center), ("У указателя", Place::Cursor)];
+            buttons(v, y, places.iter().enumerate().map(|(k, (n, pl))| (n.to_string(), s.place == *pl, Id::Place(k))).collect());
+        });
+        block(3, "Отступ от краёв экрана", "отступ край экран панель задач", &mut |v, y| {
+            stepper(v, y, "Отступ от краёв экрана", format!("{}", s.margin), Id::Margin(-1), Id::Margin(1));
+        });
+        // 4 — Поведение: каждый переключатель — свой блок, чтобы находился поиском.
         for (k, t) in TOGGLES.iter().enumerate() {
-            push(&mut v, Rect::xywh(PAD, y, inner, ROW), Kind::Toggle((*t).into(), self.toggle_value(k)), Some(Id::Toggle(k)));
-            y += ROW;
+            let cat = if k >= 6 { 5 } else { 4 };
+            block(cat, t, TOGGLE_WORDS[k], &mut |v, y| {
+                v.push(Ctl { r: Rect::xywh(CL, *y, inner, ROW), kind: Kind::Toggle((*t).into(), self.toggle_value(k)), id: Some(Id::Toggle(k)), fixed: false });
+                *y += ROW;
+            });
         }
-        if winutil::elevated() {
-            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Best Start работает с правами администратора, как Start11: меню открывается везде, и над играми. Программы из меню запускаются без этих прав, как из обычного «Пуска».".into()), None);
-            y += 44.0;
-        } else {
-            push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label("Best Start работает без прав администратора: над играми и окнами администратора меню может не открыться.".into()), None);
-            y += 44.0;
-            buttons(&mut v, &mut y, &self.gfx, vec![("Перезапустить с правами администратора".into(), false, Id::Elevate)]);
-        }
-        let mod_line = if hooks::mod_active() { "Мод Windhawk работает: «Пуск» перехватывается без мелькания" } else { "Мод Windhawk не найден: работает свой перехват (README)" };
-        push(&mut v, Rect::xywh(PAD, y, inner, 40.0), Kind::Label(mod_line.into()), None);
-        y += 44.0;
-
-        header(&mut v, &mut y, "Раскладка");
-        buttons(&mut v, &mut y, &self.gfx, vec![("Сохранить в файл…".into(), false, Id::Export), ("Загрузить…".into(), false, Id::Import), ("Папка настроек".into(), false, Id::Folder)]);
-        (v, y + PAD)
+        // 5 — Windows: права, перехват «Пуска».
+        block(5, "Права администратора", "администратор права игры uac запуск", &mut |v, y| {
+            if winutil::elevated() {
+                label(v, y, "Best Start работает с правами администратора, как Start11: меню открывается везде, и над играми. Программы из меню запускаются без этих прав, как из обычного «Пуска».".into(), 52.0);
+            } else {
+                label(v, y, "Best Start работает без прав администратора: над играми и окнами администратора меню может не открыться.".into(), 36.0);
+                buttons(v, y, vec![("Перезапустить с правами администратора".into(), false, Id::Elevate)]);
+            }
+        });
+        block(5, "Мод Windhawk", "windhawk мод перо стилус перехват пуск", &mut |v, y| {
+            let mod_line = if hooks::mod_active() { "Мод Windhawk работает: «Пуск» перехватывается без мелькания" } else { "Мод Windhawk не найден: работает свой перехват (README)" };
+            label(v, y, mod_line.into(), 36.0);
+        });
+        // 6 — Раскладка.
+        block(6, "Раскладка", "раскладка сохранить загрузить файл экспорт импорт папка настроек", &mut |v, y| {
+            header(v, y, "Раскладка");
+            buttons(v, y, vec![("Сохранить в файл…".into(), false, Id::Export), ("Загрузить…".into(), false, Id::Import), ("Папка настроек".into(), false, Id::Folder)]);
+        });
+        out
     }
 
     pub(crate) fn render_panel(&mut self) {
@@ -310,60 +433,32 @@ impl App {
         let rad = self.layout.settings.style.radius().min(10.0);
         let ok = t.draw(&self.gfx, |g| {
             g.fill(Rect::xywh(0.0, 0.0, W, view_h), th.bg);
-            for c in &ctls {
-                let r = c.r.offset(0.0, -scroll);
-                if r.b < 0.0 || r.t > view_h {
-                    continue;
-                }
+            // Полоса разделов слева и верхняя полоса — под неподвижными элементами.
+            g.fill(Rect::xywh(0.0, 0.0, NAV, view_h), th.panel);
+            g.line(NAV, 0.0, NAV, view_h, th.line, 1.0);
+            let draw = |g: &crate::gfx::Painter, c: &Ctl, r: Rect| {
                 let hover = c.id.is_some() && c.id == p.hover;
-                match &c.kind {
-                    Kind::Header(s) => g.text(s, r, &Text::new(if c.r.t < PAD + 1.0 { 16.0 } else { 13.0 }, if c.r.t < PAD + 1.0 { th.text } else { crate::view::accent_text(&th) }).bold(true)),
-                    Kind::Label(s) => g.text(s, r, &Text::new(12.0, th.muted).wrap(true)),
-                    Kind::Value(s) => g.text(s, r, &Text::new(13.0, th.text).center()),
-                    Kind::Button(s, on) => {
-                        let bg = if *on { th.accent } else if hover { th.hover } else { th.panel };
-                        g.fill_round(r, rad, bg);
-                        let col = if *on { on_accent(&th) } else { th.text };
-                        if c.id == Some(Id::Close) {
-                            g.glyph('\u{E711}', r, 12.0, col);
-                        } else {
-                            g.text(s, r, &Text::new(12.0, col).center());
-                        }
+                self.paint_ctl(g, p, c, r, hover, rad);
+            };
+            g.clip(Rect::xywh(NAV + 1.0, TOP, W - NAV - 1.0, view_h - TOP), |g| {
+                for c in ctls.iter().filter(|c| !c.fixed) {
+                    let r = c.r.offset(0.0, -scroll);
+                    if r.b < TOP || r.t > view_h {
+                        continue;
                     }
-                    Kind::Toggle(s, on) => {
-                        if hover {
-                            g.fill_round(r, rad, th.hover);
-                        }
-                        let sw = Rect::xywh(r.r - 44.0, r.t + (r.h() - 20.0) / 2.0, 40.0, 20.0);
-                        g.fill_round(sw, 10.0, if *on { th.accent } else { th.line });
-                        let knob = if *on { Rect::xywh(sw.r - 18.0, sw.t + 2.0, 16.0, 16.0) } else { Rect::xywh(sw.l + 2.0, sw.t + 2.0, 16.0, 16.0) };
-                        g.ellipse(knob, if *on { on_accent(&th) } else { th.text });
-                        g.text(s, Rect { l: r.l + 6.0, r: sw.l - 8.0, ..r }, &Text::new(12.0, th.text));
-                    }
-                    Kind::Swatch(col, on) => {
-                        let cc = crate::config::parse_color(col).unwrap_or(th.accent);
-                        g.fill_round(r, r.h() / 2.0, cc);
-                        if *on {
-                            g.stroke_round(r.inset(-3.0), r.h() / 2.0 + 3.0, th.text, 2.0);
-                        }
-                    }
-                    Kind::Field => {
-                        let (f, hint) = if c.id == Some(Id::FontField) { (&p.font, "Введите название шрифта…") } else { (&p.accent, "#rrggbb") };
-                        paint_field(g, &th, r, f, hint, rad.min(8.0), p.focus == c.id);
-                    }
-                    Kind::Font(name, on) => {
-                        if *on || hover {
-                            g.fill_round(r, rad, if *on { th.active } else { th.hover });
-                        }
-                        g.text_in(name, Rect { l: r.l + 10.0, r: r.r - 70.0, ..r }, name, 14.0, th.text);
-                        g.text_in("Абв Abc", Rect { l: r.r - 70.0, r: r.r - 6.0, ..r }, name, 12.0, th.muted);
-                    }
+                    draw(g, c, r);
                 }
+            });
+            g.fill(Rect::xywh(NAV + 1.0, 0.0, W - NAV - 1.0, TOP), th.bg);
+            g.line(NAV, TOP - 0.5, W, TOP - 0.5, th.line, 1.0);
+            for c in ctls.iter().filter(|c| c.fixed) {
+                draw(g, c, c.r);
             }
             // Полоса прокрутки.
             if content_h > view_h {
-                let len = (view_h * view_h / content_h).max(24.0);
-                let at = (view_h - len) * scroll / (content_h - view_h);
+                let list_h = view_h - TOP;
+                let len = (list_h * list_h / (content_h - TOP)).max(24.0);
+                let at = TOP + (list_h - len) * scroll / (content_h - view_h);
                 g.fill(Rect::xywh(W - 4.0, at, 3.0, len), mix(th.line, th.text, 0.2));
             }
         });
@@ -375,12 +470,86 @@ impl App {
         }
     }
 
+    /// Один элемент окна настроек.
+    fn paint_ctl(&self, g: &crate::gfx::Painter, p: &Panel, c: &Ctl, r: Rect, hover: bool, rad: f32) {
+        let th = self.th();
+        match &c.kind {
+            Kind::Header(s) => {
+                let top = c.fixed;
+                g.text(s, r, &Text::new(if top { 16.0 } else { 13.0 }, if top { th.text } else { crate::view::accent_text(&th) }).bold(true))
+            }
+            Kind::Label(s) => g.text(s, r, &Text::new(12.0, th.muted).wrap(true)),
+            Kind::Value(s) => g.text(s, r, &Text::new(13.0, th.text).center()),
+            Kind::Nav(s, on) => {
+                if *on || hover {
+                    g.fill_round(r, rad, if *on { th.active } else { th.hover });
+                }
+                if *on {
+                    g.fill_round(Rect { r: r.l + 3.0, t: r.t + 8.0, b: r.b - 8.0, ..r }, 1.5, th.accent);
+                }
+                g.text(s, Rect { l: r.l + 12.0, ..r }, &Text::new(13.0, th.text).bold(*on));
+            }
+            Kind::Button(s, on) => {
+                let bg = if *on { th.accent } else if hover { th.hover } else { th.panel };
+                g.fill_round(r, rad, bg);
+                let col = if *on { on_accent(&th) } else { th.text };
+                if c.id == Some(Id::Close) {
+                    g.glyph('\u{E711}', r, 12.0, col);
+                } else {
+                    g.text(s, r, &Text::new(12.0, col).center());
+                }
+            }
+            Kind::Toggle(s, on) => {
+                if hover {
+                    g.fill_round(r, rad, th.hover);
+                }
+                let sw = Rect::xywh(r.r - 44.0, r.t + (r.h() - 20.0) / 2.0, 40.0, 20.0);
+                g.fill_round(sw, 10.0, if *on { th.accent } else { th.line });
+                let knob = if *on { Rect::xywh(sw.r - 18.0, sw.t + 2.0, 16.0, 16.0) } else { Rect::xywh(sw.l + 2.0, sw.t + 2.0, 16.0, 16.0) };
+                g.ellipse(knob, if *on { on_accent(&th) } else { th.text });
+                g.text(s, Rect { l: r.l + 6.0, r: sw.l - 8.0, ..r }, &Text::new(12.0, th.text));
+            }
+            Kind::Swatch(col, on) => {
+                let cc = crate::config::parse_color(col).unwrap_or(th.accent);
+                g.fill_round(r, r.h() / 2.0, cc);
+                if *on {
+                    g.stroke_round(r.inset(-3.0), r.h() / 2.0 + 3.0, th.text, 2.0);
+                }
+            }
+            Kind::Field => {
+                let (f, hint) = match c.id {
+                    Some(Id::FontField) => (&p.font, "Введите название шрифта…"),
+                    Some(Id::SearchField) => (&p.search, "Поиск по настройкам: шрифт, фон, клавиша Win…"),
+                    _ => (&p.accent, "#rrggbb"),
+                };
+                paint_field(g, &th, r, f, hint, rad.min(8.0), p.focus == c.id);
+                if c.id == Some(Id::SearchField) && p.search.is_empty() {
+                    g.glyph('\u{E721}', Rect { l: r.r - 30.0, ..r }, 12.0, th.muted);
+                }
+            }
+            Kind::Font(name, on) => {
+                if *on || hover {
+                    g.fill_round(r, rad, if *on { th.active } else { th.hover });
+                }
+                g.text_in(name, Rect { l: r.l + 10.0, r: r.r - 70.0, ..r }, name, 14.0, th.text);
+                g.text_in("Абв Abc", Rect { l: r.r - 70.0, r: r.r - 6.0, ..r }, name, 12.0, th.muted);
+            }
+        }
+    }
+
     fn panel_hit(&self, x: f32, y: f32) -> Option<(Id, Rect)> {
         let p = self.panel.as_ref()?;
         let (ctls, content_h) = self.panel_layout(p);
         let view_h = p.size.1 as f32 / p.scale;
         let scroll = p.scroll.clamp(0.0, (content_h - view_h).max(0.0));
-        ctls.into_iter().filter(|c| c.id.is_some()).map(|c| (c.id.unwrap(), c.r.offset(0.0, -scroll))).find(|(_, r)| r.contains(x, y))
+        // Сначала неподвижные (они поверх), потом прокручиваемые — только в своей области.
+        let fixed = ctls.iter().filter(|c| c.fixed && c.id.is_some()).map(|c| (c.id.unwrap(), c.r)).find(|(_, r)| r.contains(x, y));
+        fixed.or_else(|| {
+            if x < NAV || y < TOP {
+                return None;
+            }
+            ctls.into_iter().filter(|c| !c.fixed && c.id.is_some()).map(|c| (c.id.unwrap(), c.r.offset(0.0, -scroll))).find(|(_, r)| r.contains(x, y))
+        })
     }
 
     fn panel_point(&self, lp: LPARAM) -> (f32, f32) {
@@ -406,11 +575,11 @@ impl App {
                     unsafe { SetCapture(self.panel.as_ref().unwrap().hwnd) };
                 }
                 // Поле ввода: курсор туда, где коснулись.
-                if let Some((fid @ (Id::FontField | Id::AccentField), r)) = hit {
+                if let Some((fid @ (Id::FontField | Id::AccentField | Id::SearchField), r)) = hit {
                     let gfx = &self.gfx;
                     let p = self.panel.as_mut().unwrap();
                     p.focus = Some(fid);
-                    let f = if fid == Id::FontField { &mut p.font } else { &mut p.accent };
+                    let f = p.field_mut(fid);
                     place_caret(gfx, r, f, x);
                     if !mouse && self.layout.settings.touch_keyboard {
                         winutil::toggle_touch_keyboard();
@@ -472,7 +641,7 @@ impl App {
                     }
                     return Some(LRESULT(0));
                 };
-                let f = if focus == Id::FontField { &mut p.font } else { &mut p.accent };
+                let f = p.field_mut(focus);
                 let handled = match vk {
                     VK_ESCAPE => {
                         p.focus = None;
@@ -519,6 +688,9 @@ impl App {
                     _ => false,
                 };
                 if handled {
+                    if focus == Id::SearchField {
+                        self.panel.as_mut().unwrap().scroll = 0.0;
+                    }
                     // Цвет акцента применяется сразу, как только набран целиком.
                     if focus == Id::AccentField && crate::config::parse_color(&self.panel.as_ref().unwrap().accent.text).is_some() {
                         self.apply_field(Id::AccentField);
@@ -531,9 +703,9 @@ impl App {
                     let p = self.panel.as_mut().unwrap();
                     if let Some(focus) = p.focus {
                         let mut b = [0u8; 4];
-                        let f = if focus == Id::FontField { &mut p.font } else { &mut p.accent };
+                        let f = p.field_mut(focus);
                         f.insert(c.encode_utf8(&mut b));
-                        p.scroll = p.scroll.min(400.0);
+                        p.scroll = if focus == Id::SearchField { 0.0 } else { p.scroll.min(400.0) };
                         if focus == Id::AccentField && crate::config::parse_color(&self.panel.as_ref().unwrap().accent.text).is_some() {
                             self.apply_field(Id::AccentField);
                         }
@@ -556,7 +728,7 @@ impl App {
                 // Фокус ушёл не в меню и не в настройки — закрываем и то и другое, как обычный «Пуск».
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     let to = HWND(lp.0 as *mut _);
-                    if to != self.hwnd && self.modal == 0 && !self.edit {
+                    if !self.ours(to) && self.modal == 0 && !self.edit {
                         self.hide();
                         return Some(LRESULT(0));
                     }
@@ -728,7 +900,17 @@ impl App {
             Id::Export => self.panel_command(crate::app::PanelCmd::Export),
             Id::Import => self.panel_command(crate::app::PanelCmd::Import),
             Id::Folder => self.panel_command(crate::app::PanelCmd::Folder),
-            Id::AccentField | Id::FontField => {}
+            Id::AccentField | Id::FontField | Id::SearchField => {}
+            Id::Cat(k) => {
+                if let Some(p) = &mut self.panel {
+                    p.cat = k;
+                    p.scroll = 0.0;
+                    p.search = Field::new(String::new());
+                    if p.focus == Some(Id::SearchField) {
+                        p.focus = None;
+                    }
+                }
+            }
         }
     }
 }

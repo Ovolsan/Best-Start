@@ -1,11 +1,25 @@
-//! Выбор цвета прямо в меню: квадрат насыщенности и яркости, полоса оттенка, прозрачность,
-//! код цвета, последние и сохранённые цвета. Меню сразу показывает выбранный цвет.
+//! Выбор цвета — отдельное окно рядом с меню (его можно отодвинуть за заголовок): квадрат
+//! насыщенности и яркости, полоса оттенка, прозрачность, код цвета, пипетка, последние и
+//! сохранённые цвета. Меню сразу показывает выбранный цвет.
 
 use crate::app::App;
 use crate::config::{self, hex_color, parse_color};
 use crate::field::Field;
-use crate::gfx::{Bgra, Painter, Rect, Text};
+use crate::gfx::{Bgra, Painter, Rect, Target, Text};
 use crate::view::{on_accent, paint_field, place_caret};
+use crate::winutil;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetDC, GetPixel, PAINTSTRUCT, ReleaseDC, ScreenToClient, ValidateRect};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Pointer::GetPointerType;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+pub const CLASS: PCWSTR = w!("BestStart.Picker");
+pub const DROP_CLASS: PCWSTR = w!("BestStart.Eyedrop");
+/// Ширина окна выбора цвета.
+const PW: f32 = 340.0;
+const TITLE: f32 = 34.0;
 
 /// Чей цвет выбираем.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,6 +46,16 @@ pub struct Picker {
     pub hex: Field,
     pub hex_focus: bool,
     pub drag: Option<Part>,
+    pub hwnd: HWND,
+    target: Option<Target>,
+    scale: f32,
+    /// Перетаскивание окна за заголовок: где был указатель и окно в начале.
+    moving: Option<(POINT, RECT)>,
+    /// Пипетка: окно поверх экрана и цвет под указателем.
+    pub eyedrop: Option<HWND>,
+    peek: Option<[f32; 4]>,
+    /// Точка указателя на экране из последнего сообщения (у пера и пальца курсор отстаёт).
+    ptr: POINT,
 }
 
 /// Где что лежит в окне выбора цвета.
@@ -42,6 +66,7 @@ pub struct Geo {
     pub alpha: Option<Rect>,
     pub hex: Rect,
     pub preview: Rect,
+    pub eyedrop: Rect,
     pub recent: Vec<Rect>,
     pub saved: Vec<Rect>,
     pub save: Rect,
@@ -128,26 +153,84 @@ impl App {
 
     pub(crate) fn open_picker(&mut self, what: ColorFor) {
         self.input = None;
+        self.close_picker_window();
         let c = parse_color(&self.picker_current(what)).unwrap_or([0.16, 0.17, 0.2, 1.0]);
-        let mut p = Picker { what, hsv: [0.0, 0.0, 0.0], alpha: 1.0, hex: Field::new(String::new()), hex_focus: false, drag: None };
+        let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
+        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("Best Start — цвет"), WS_POPUP, 0, 0, 340, 500, Some(self.hwnd), None, hinst, None) }) else { return };
+        winutil::style_window(hwnd, self.th().line, winutil::Backdrop::None, self.layout.settings.style.round_window());
+        let mut p = Picker { what, hsv: [0.0, 0.0, 0.0], alpha: 1.0, hex: Field::new(String::new()), hex_focus: false, drag: None, hwnd, target: None, scale: self.scale, moving: None, eyedrop: None, peek: None, ptr: POINT::default() };
         p.set(c);
         p.sync_hex();
         self.snapshot();
         self.picker = Some(p);
-        self.render();
+        self.place_picker();
+        winutil::cloak(hwnd, true);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.render_picker();
+        winutil::dwm_flush();
+        winutil::cloak(hwnd, false);
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+
+    /// Рядом с меню, чтобы меню и плитки были видны целиком: справа (за окном настроек, если оно
+    /// справа), иначе слева, иначе у правого края экрана.
+    fn place_picker(&mut self) {
+        let h_dip = self.picker_height();
+        let panel = self.panel.as_ref().map(|p| p.hwnd);
+        let Some(p) = &mut self.picker else { return };
+        let k = self.scale;
+        p.scale = k;
+        let mut mr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut mr);
+        }
+        let (_, work) = winutil::monitor_at(POINT { x: (mr.left + mr.right) / 2, y: (mr.top + mr.bottom) / 2 });
+        let (w, h) = ((PW * k).round() as i32, (h_dip * k).round() as i32);
+        let mut right = mr.right;
+        if let Some(ph) = panel {
+            let mut pr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(ph, &mut pr);
+            }
+            if pr.left >= mr.right - 4 {
+                right = pr.right;
+            }
+        }
+        let x = if right + w <= work.right {
+            right
+        } else if mr.left - w >= work.left {
+            mr.left - w
+        } else {
+            work.right - w
+        };
+        let y = (mr.bottom - h).clamp(work.top, (work.bottom - h).max(work.top));
+        unsafe {
+            let _ = SetWindowPos(p.hwnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE);
+        }
+        if let Some(t) = &p.target {
+            t.resize(w as u32, h as u32, 96.0 * k);
+        }
+    }
+
+    fn picker_height(&self) -> f32 {
+        let with_alpha = self.picker.as_ref().is_some_and(|p| matches!(p.what, ColorFor::Item(_)));
+        TITLE + 150.0 + 12.0 + 18.0 + if with_alpha { 26.0 } else { 0.0 } + 12.0 + 32.0 + 10.0 + 30.0 + 10.0 + 2.0 * (18.0 + SW + 8.0) + 8.0 + 30.0 + 14.0
     }
 
     pub(crate) fn picker_geo(&self) -> Option<Geo> {
         let p = self.picker.as_ref()?;
-        let s = &self.layout.settings;
-        let w = (s.width - 24.0).clamp(200.0, 360.0);
+        let w = PW;
         let with_alpha = matches!(p.what, ColorFor::Item(_));
         let with_none = matches!(p.what, ColorFor::Item(_));
-        let h = 30.0 + 150.0 + 12.0 + 18.0 + if with_alpha { 26.0 } else { 0.0 } + 12.0 + 32.0 + 10.0 + 2.0 * (18.0 + SW + 8.0) + 8.0 + 30.0 + 14.0;
-        let frame = Rect::xywh((s.width - w) / 2.0, ((s.height - h) / 2.0).max(8.0), w, h);
+        let frame = Rect::xywh(0.0, 0.0, w, self.picker_height());
         let l = frame.l + 14.0;
         let r = frame.r - 14.0;
-        let mut y = frame.t + 34.0;
+        let mut y = frame.t + TITLE;
         let sv = Rect { l, r, t: y, b: y + 150.0 };
         y = sv.b + 12.0;
         let hue = Rect { l, r, t: y, b: y + 18.0 };
@@ -159,9 +242,12 @@ impl App {
         });
         y += 4.0;
         let preview = Rect { l, r: l + 32.0, t: y, b: y + 32.0 };
-        let save = Rect { l: r - 104.0, r, t: y, b: y + 32.0 };
-        let hex = Rect { l: preview.r + 8.0, r: save.l - 8.0, t: y, b: y + 32.0 };
+        let hex = Rect { l: preview.r + 8.0, r, t: y, b: y + 32.0 };
         y += 42.0;
+        let mid = (l + r) / 2.0;
+        let eyedrop = Rect { l, r: mid - 4.0, t: y, b: y + 30.0 };
+        let save = Rect { l: mid + 4.0, r, t: y, b: y + 30.0 };
+        y += 40.0;
         let row = |y: f32, n: usize| -> Vec<Rect> { (0..n.min(ROW_N)).map(|k| Rect::xywh(l + k as f32 * (SW + 6.0), y, SW, SW)).collect() };
         let recent = row(y + 18.0, self.state.recent_colors.len());
         y += 18.0 + SW + 8.0;
@@ -170,7 +256,7 @@ impl App {
         let ok = Rect { l: r - 96.0, r, t: y, b: y + 30.0 };
         let cancel = Rect { l: ok.l - 8.0 - 96.0, r: ok.l - 8.0, ..ok };
         let none = with_none.then(|| Rect { l, r: l + 96.0, ..ok });
-        Some(Geo { frame, sv, hue, alpha, hex, preview, recent, saved, save, none, ok, cancel })
+        Some(Geo { frame, sv, hue, alpha, hex, preview, eyedrop, recent, saved, save, none, ok, cancel })
     }
 
     /// Применяет цвет сразу, чтобы меню показывало, как будет.
@@ -197,6 +283,7 @@ impl App {
         }
         self.render();
         self.render_panel();
+        self.render_picker();
     }
 
     fn picker_live(&mut self) {
@@ -206,10 +293,28 @@ impl App {
         self.picker_apply(&c);
     }
 
+    /// Убрать окно цвета и пипетку (без сохранения и без отмены).
+    fn close_picker_window(&mut self) {
+        if let Some(p) = self.picker.take() {
+            unsafe {
+                if let Some(d) = p.eyedrop {
+                    let _ = DestroyWindow(d);
+                }
+                let _ = DestroyWindow(p.hwnd);
+            }
+        }
+    }
+
     fn picker_close(&mut self, keep: bool) {
         let Some(p) = self.picker.take() else { return };
-        if let Some(t) = &self.target {
-            t.forget("pick:");
+        unsafe {
+            if let Some(d) = p.eyedrop {
+                let _ = DestroyWindow(d);
+            }
+            let _ = DestroyWindow(p.hwnd);
+        }
+        if self.visible {
+            winutil::force_foreground(self.hwnd);
         }
         if keep {
             let c = self.picker_current(p.what);
@@ -257,14 +362,27 @@ impl App {
         let Some(g) = self.picker_geo() else { return };
         if mouse {
             unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.hwnd);
+                let _ = SetCapture(self.picker.as_ref().unwrap().hwnd);
             }
         }
         if let Some(p) = &mut self.picker {
             p.hex_focus = false;
         }
-        if !g.frame.contains(x, y) || g.cancel.contains(x, y) {
+        if y < TITLE {
+            // Заголовок — окно можно отодвинуть мышью, пальцем или пером.
+            let p = self.picker.as_mut().unwrap();
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(p.hwnd, &mut rc);
+            }
+            p.moving = Some((p.ptr, rc));
+            return;
+        }
+        if g.cancel.contains(x, y) {
             return self.picker_close(false);
+        }
+        if g.eyedrop.contains(x, y) {
+            return self.start_eyedrop();
         }
         if g.ok.contains(x, y) {
             return self.picker_close(true);
@@ -277,7 +395,7 @@ impl App {
             let c = self.picker.as_ref().unwrap().hex_string();
             push_color(&mut self.state.saved_colors, &c);
             config::save_state(&self.dir, &self.state);
-            self.render();
+            self.render_picker();
             return;
         }
         let part = if g.sv.inset(-6.0).contains(x, y) {
@@ -301,7 +419,7 @@ impl App {
             if !mouse && self.layout.settings.touch_keyboard {
                 crate::winutil::toggle_touch_keyboard();
             }
-            self.render();
+            self.render_picker();
             return;
         }
         let pick = g.recent.iter().position(|r| r.contains(x, y)).and_then(|k| self.state.recent_colors.get(k).cloned())
@@ -313,10 +431,17 @@ impl App {
             p.set(c);
             return self.picker_live();
         }
-        self.render();
+        self.render_picker();
     }
 
     pub(crate) fn picker_move(&mut self, x: f32, y: f32) {
+        if let Some((pt0, rc)) = self.picker.as_ref().and_then(|p| p.moving) {
+            let pt = self.picker.as_ref().unwrap().ptr;
+            unsafe {
+                let _ = SetWindowPos(self.picker.as_ref().unwrap().hwnd, None, rc.left + pt.x - pt0.x, rc.top + pt.y - pt0.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return;
+        }
         if let Some(part) = self.picker.as_ref().and_then(|p| p.drag) {
             self.picker_point(part, x, y);
         }
@@ -325,6 +450,7 @@ impl App {
     pub(crate) fn picker_up(&mut self) {
         if let Some(p) = &mut self.picker {
             p.drag = None;
+            p.moving = None;
         }
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -335,6 +461,7 @@ impl App {
     pub(crate) fn picker_key(&mut self, vk: u16, ctrl: bool) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         match VIRTUAL_KEY(vk) {
+            VK_ESCAPE if self.picker.as_ref().is_some_and(|p| p.eyedrop.is_some()) => self.stop_eyedrop(None),
             VK_ESCAPE => self.picker_close(false),
             VK_RETURN => {
                 self.picker_hex_typed();
@@ -372,24 +499,23 @@ impl App {
             let hex = p.hex_string();
             self.picker_apply(&hex);
         } else {
-            self.render();
+            self.render_picker();
         }
     }
 
     pub(crate) fn paint_picker(&self, p: &Painter) {
         let (Some(pk), Some(g)) = (&self.picker, self.picker_geo()) else { return };
         let th = self.th();
-        let s = &self.layout.settings;
         let rad = self.layout.settings.style.radius().min(10.0);
-        p.fill(Rect::xywh(0.0, 0.0, s.width, s.height), [0.0, 0.0, 0.0, 0.45]);
-        p.fill_round(g.frame, rad, th.panel);
-        p.stroke_round(g.frame, rad, th.line, 1.0);
+        p.fill(g.frame, th.panel);
         let title = match pk.what {
             ColorFor::Item(_) => "Цвет фона ярлыка",
             ColorFor::Accent => "Цвет акцента",
             ColorFor::MenuBg => "Цвет фона меню",
         };
-        p.text(title, Rect { l: g.frame.l + 14.0, r: g.frame.r - 14.0, t: g.frame.t + 8.0, b: g.frame.t + 30.0 }, &Text::new(13.0, th.text).bold(true));
+        p.text(title, Rect { l: g.frame.l + 14.0, r: g.frame.r - 40.0, t: g.frame.t + 4.0, b: g.frame.t + TITLE }, &Text::new(13.0, th.text).bold(true));
+        // Знак «перетащить»: окно двигается за заголовок.
+        p.glyph('\u{E7C2}', Rect { l: g.frame.r - 36.0, r: g.frame.r - 8.0, t: g.frame.t + 4.0, b: g.frame.t + TITLE }, 13.0, th.muted);
 
         // Квадрат: вправо — насыщеннее, вверх — ярче. Картинка своя для каждого оттенка.
         let hue = pk.hsv[0].round() as i32;
@@ -411,14 +537,24 @@ impl App {
         }
 
         checker(p, g.preview);
-        p.fill_round(g.preview, 4.0, pk.color());
+        p.fill_round(g.preview, 4.0, pk.peek.unwrap_or(pk.color()));
         p.stroke_round(g.preview, 4.0, th.line, 1.0);
-        paint_field(p, &th, g.hex, &pk.hex, "#rrggbb", rad.min(8.0), pk.hex_focus);
+        match pk.peek {
+            // Пипетка: под указателем — этот цвет; нажмите, чтобы взять.
+            Some(c) => {
+                let f = Field::new(hex_color([c[0], c[1], c[2], 1.0]));
+                paint_field(p, &th, g.hex, &f, "", rad.min(8.0), false);
+            }
+            None => paint_field(p, &th, g.hex, &pk.hex, "#rrggbb", rad.min(8.0), pk.hex_focus),
+        }
+        let on = pk.eyedrop.is_some();
+        p.fill_round(g.eyedrop, rad, if on { th.accent } else { th.hover });
+        p.text(if on { "Нажмите на экран…" } else { "Пипетка" }, g.eyedrop, &Text::new(11.0, if on { on_accent(&th) } else { th.text }).center());
         p.fill_round(g.save, rad, th.hover);
         p.text("Сохранить цвет", g.save, &Text::new(11.0, th.text).center());
 
         let label_y = |rects: &[Rect], fallback: f32| rects.first().map(|r| r.t - 18.0).unwrap_or(fallback);
-        let recent_y = g.preview.b + 10.0;
+        let recent_y = g.save.b + 10.0;
         let saved_y = recent_y + 18.0 + SW + 8.0;
         let lt = Text::new(11.0, th.muted);
         p.text(if self.state.recent_colors.is_empty() { "Последние: пока нет" } else { "Последние" }, Rect { l: g.frame.l + 14.0, r: g.frame.r - 14.0, t: label_y(&g.recent, recent_y), b: label_y(&g.recent, recent_y) + 16.0 }, &lt);
@@ -438,6 +574,209 @@ impl App {
         p.fill_round(g.ok, rad, th.accent);
         p.text("Готово", g.ok, &Text::new(12.0, on_accent(&th)).center().bold(true));
     }
+}
+
+impl App {
+    pub(crate) fn render_picker(&mut self) {
+        let Some(pk) = &mut self.picker else { return };
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(pk.hwnd, &mut rc);
+        }
+        if pk.target.is_none() {
+            pk.target = Target::new(&self.gfx, pk.hwnd, rc.right.max(1) as u32, rc.bottom.max(1) as u32, 96.0 * pk.scale).ok();
+        }
+        let pk = self.picker.as_ref().unwrap();
+        let Some(t) = &pk.target else { return };
+        let ok = t.draw(&self.gfx, |p| self.paint_picker(p));
+        let hwnd = pk.hwnd;
+        if !ok {
+            self.picker.as_mut().unwrap().target = None;
+        }
+        unsafe {
+            let _ = ValidateRect(Some(hwnd), None);
+        }
+    }
+
+    fn picker_point_of(&self, lp: LPARAM) -> (f32, f32) {
+        let Some(p) = &self.picker else { return (0.0, 0.0) };
+        let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        unsafe {
+            let _ = ScreenToClient(p.hwnd, &mut pt);
+        }
+        (pt.x as f32 / p.scale, pt.y as f32 / p.scale)
+    }
+
+    pub(crate) fn picker_event(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        self.picker.as_ref()?;
+        if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+            self.picker.as_mut().unwrap().ptr = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        }
+        match msg {
+            WM_POINTERDOWN => {
+                let id = (wp.0 & 0xFFFF) as u32;
+                let (x, y) = self.picker_point_of(lp);
+                let mut kind = POINTER_INPUT_TYPE::default();
+                let mouse = unsafe { GetPointerType(id, &mut kind) }.is_ok() && kind.0 == 4;
+                self.picker_down(x, y, mouse);
+            }
+            WM_POINTERUPDATE => {
+                let (x, y) = self.picker_point_of(lp);
+                self.picker_move(x, y);
+            }
+            WM_POINTERUP => self.picker_up(),
+            WM_KEYDOWN => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if !self.picker_key(wp.0 as u16, ctrl) {
+                    return None;
+                }
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
+                    let mut b = [0u8; 4];
+                    self.picker_char(c.encode_utf8(&mut b));
+                }
+            }
+            WM_PAINT => {
+                let hwnd = self.picker.as_ref().unwrap().hwnd;
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    BeginPaint(hwnd, &mut ps);
+                }
+                self.render_picker();
+                unsafe {
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
+            WM_ACTIVATE => {
+                // Фокус ушёл не в наши окна — как и меню, закрываемся (без изменений).
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    let to = HWND(lp.0 as *mut _);
+                    if !self.ours(to) && self.modal == 0 && !self.edit {
+                        self.hide();
+                        return Some(LRESULT(0));
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    // --- Пипетка ---------------------------------------------------------------------------
+
+    /// Прозрачное окно поверх всех экранов: указатель над ним показывает цвет под собой, нажатие берёт его.
+    fn start_eyedrop(&mut self) {
+        if self.picker.as_ref().is_none_or(|p| p.eyedrop.is_some()) {
+            return;
+        }
+        let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
+        let (x, y, w, h) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+        let owner = self.picker.as_ref().unwrap().hwnd;
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE, DROP_CLASS, w!("Best Start — пипетка"), WS_POPUP, x, y, w, h, Some(owner), None, hinst, None) };
+        let Ok(hwnd) = hwnd else { return };
+        unsafe {
+            // Почти прозрачное (не совсем: иначе нажатия проходят сквозь окно).
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.picker.as_mut().unwrap().eyedrop = Some(hwnd);
+        self.render_picker();
+    }
+
+    fn stop_eyedrop(&mut self, pick: Option<[f32; 4]>) {
+        let Some(p) = &mut self.picker else { return };
+        if let Some(d) = p.eyedrop.take() {
+            unsafe {
+                let _ = DestroyWindow(d);
+            }
+        }
+        p.peek = None;
+        if let Some(c) = pick {
+            let a = p.alpha;
+            p.set([c[0], c[1], c[2], a]);
+            return self.picker_live();
+        }
+        self.render_picker();
+    }
+
+    pub(crate) fn eyedrop_event(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        self.picker.as_ref()?.eyedrop?;
+        let pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        match msg {
+            WM_POINTERUPDATE => {
+                let c = screen_color(pt);
+                if let Some(p) = &mut self.picker {
+                    p.peek = c;
+                }
+                self.render_picker();
+            }
+            WM_POINTERUP => {
+                let flags = ((wp.0 >> 16) & 0xFFFF) as u32;
+                // Правая кнопка или кнопка пера — отмена, иначе берём цвет.
+                let right = flags & 0x20 != 0;
+                let c = if right { None } else { screen_color(pt) };
+                self.stop_eyedrop(c);
+            }
+            WM_POINTERDOWN => {}
+            WM_SETCURSOR => unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
+                    SetCursor(Some(c));
+                }
+            },
+            _ => return None,
+        }
+        Some(LRESULT(1))
+    }
+
+    /// Окна Best Start: фокус в них — не повод закрывать меню.
+    pub(crate) fn ours(&self, h: HWND) -> bool {
+        h == self.hwnd
+            || self.panel.as_ref().is_some_and(|p| p.hwnd == h)
+            || self.folder.as_ref().is_some_and(|f| f.hwnd == h)
+            || self.picker.as_ref().is_some_and(|p| p.hwnd == h || p.eyedrop == Some(h))
+    }
+}
+
+/// Цвет точки экрана (что видно на экране, вместе с меню).
+fn screen_color(pt: POINT) -> Option<[f32; 4]> {
+    unsafe {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, pt.x, pt.y);
+        ReleaseDC(None, dc);
+        if c.0 == 0xFFFF_FFFF {
+            return None;
+        }
+        let v = c.0;
+        Some([(v & 0xFF) as f32 / 255.0, ((v >> 8) & 0xFF) as f32 / 255.0, ((v >> 16) & 0xFF) as f32 / 255.0, 1.0])
+    }
+}
+
+pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        0x02CC => return LRESULT(0x0000_0001 | 0x0000_0008 | 0x0000_0010 | 0x0001_0000 | 0x0008_0000 | 0x0010_0000),
+        WM_ERASEBKGND => return LRESULT(1),
+        _ => {}
+    }
+    if let Some(Some(r)) = crate::app::with_app(|a| a.picker_event(msg, wp, lp)) {
+        return r;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+pub extern "system" fn drop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        0x02CC => return LRESULT(0x0000_0001 | 0x0000_0008 | 0x0000_0010 | 0x0001_0000 | 0x0008_0000 | 0x0010_0000),
+        WM_ERASEBKGND => return LRESULT(1),
+        _ => {}
+    }
+    if let Some(Some(r)) = crate::app::with_app(|a| a.eyedrop_event(msg, wp, lp)) {
+        return r;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
 fn bar_marker(p: &Painter, r: Rect, k: f32) {
