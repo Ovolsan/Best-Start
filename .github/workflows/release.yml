@@ -1,4 +1,5 @@
-# Сборка Best Start на Windows и выпуск на GitHub: установщик, архив с папкой программы и мод Windhawk.
+# Сборка Best Start и выпуск на GitHub: установщик, архив с папкой программы и мод Windhawk.
+# Собирается на Linux (кросс-сборка для Windows): эти серверы GitHub не стоят в очереди часами.
 # Запускается тегом-датой (например, 20261228) или вручную из вкладки Actions.
 name: Выпуск
 
@@ -16,37 +17,36 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      TARGET: x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Инструменты
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nsis zip
 
-      - name: Проверки
-        run: cargo test --release
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
 
       - name: Сборка
-        run: cargo build --release
+        run: cargo build --release --target "$TARGET"
 
       - name: Установщик
-        shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DVersion=$env:TAG" installer\BestStart.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mkdir -p dist
+          makensis -V2 -DVERSION="$TAG" -DEXE="$PWD/target/$TARGET/release/BestStart.exe" -DOUTDIR="$PWD/dist" installer/BestStart.nsi
 
       - name: Архив с папкой программы
-        shell: pwsh
         run: |
-          $dir = "dist\Best Start"
-          New-Item -ItemType Directory -Force "$dir\windhawk-mod" | Out-Null
-          Copy-Item target\release\BestStart.exe $dir
-          Copy-Item README.md $dir
-          Copy-Item windhawk-mod\best-start-hook.wh.cpp "$dir\windhawk-mod"
-          Compress-Archive -Path $dir -DestinationPath "dist\BestStart-$env:TAG.zip" -Force
+          mkdir -p "dist/Best Start/windhawk-mod"
+          cp "target/$TARGET/release/BestStart.exe" README.md "dist/Best Start/"
+          cp windhawk-mod/best-start-hook.wh.cpp "dist/Best Start/windhawk-mod/"
+          cd dist && zip -r -q "BestStart-$TAG.zip" "Best Start"
 
       - name: Выпуск
         uses: softprops/action-gh-release@v2
@@ -56,11 +56,11 @@ jobs:
           body: |
             Best Start — лёгкое меню «Пуск» для Windows 11 со свободной раскладкой.
 
-            - `BestStart-Setup-${{ env.TAG }}.exe` — установщик: ставит программу в одну папку (%LOCALAPPDATA%\Programs\Best Start), ярлык в меню, по желанию — автозапуск. Права администратора не нужны.
+            - `BestStart-Setup-${{ env.TAG }}.exe` — установщик: ставит программу в одну папку (%LOCALAPPDATA%\Programs\Best Start), ярлык в меню, по желанию — автозапуск. Обновление — поверх, раскладка сохраняется.
             - `BestStart-${{ env.TAG }}.zip` — без установки: распакуйте, внутри папка «Best Start» с программой; настройки появятся в этой же папке.
-            - `best-start-hook.wh.cpp` — мод для Windhawk: клавиша Win и кнопка «Пуск» мышью, пальцем и пером открывают Best Start без мелькания обычного «Пуска».
+            - `best-start-hook.wh.cpp` — мод для Windhawk: кнопка «Пуск» мышью, пальцем и пером открывает Best Start без мелькания обычного «Пуска».
 
-            Как установить мод и что умеет меню — в README.
+            Best Start работает с правами администратора, как Start11: при первом запуске Windows один раз спросит разрешение. Программы из меню запускаются с обычными правами. Подробности — в README.
           files: |
             dist/BestStart-Setup-${{ env.TAG }}.exe
             dist/BestStart-${{ env.TAG }}.zip

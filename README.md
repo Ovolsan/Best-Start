@@ -148,6 +148,6 @@ Best keyboard), остаются над ним.
 ## Сборка
 
 Нужен [Rust](https://rustup.rs). Запустите `build.bat` — готовый файл появится в `dist\BestStart.exe`.
-Или вручную: `cargo build --release`. Установщик собирается [Inno Setup](https://jrsoftware.org/isinfo.php):
-`ISCC /DVersion=20261228 installer\BestStart.iss`. Выпуски собирает GitHub Actions
-(`.github/workflows/release.yml`).
+Или вручную: `cargo build --release`. Установщик собирается [NSIS](https://nsis.sourceforge.io)
+(на Windows и на Linux): `makensis -DVERSION=20261228 installer/BestStart.nsi`. Выпуски собирает
+GitHub Actions (`.github/workflows/release.yml`) кросс-сборкой на Linux.
