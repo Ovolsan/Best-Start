@@ -220,13 +220,50 @@ pub fn style_window(hwnd: HWND, border: [f32; 4], backdrop: Backdrop, round: boo
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("Best Start");
 
-/// Запуск вместе с Windows (раздел Run пользователя: права администратора не нужны).
-pub fn autostart_enabled() -> bool {
+fn run_key_set() -> bool {
     let mut size = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
 }
 
+/// Запуск вместе с Windows: задача планировщика «при входе» (сразу, с правами, раньше раздела Run,
+/// который Windows придерживает на несколько секунд) или — без прав администратора — раздел Run.
+pub fn autostart_enabled() -> bool {
+    // Проверка задачи — запуск schtasks, поэтому ответ запоминаем (окно настроек рисуется часто).
+    match AUTOSTART.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = run_key_set() || task_at_logon();
+            AUTOSTART.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+static AUTOSTART: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    AUTOSTART.store(0, std::sync::atomic::Ordering::Relaxed);
+    if elevated() {
+        // С правами: задача при входе; раздел Run больше не нужен.
+        let ok = register_task_with(on);
+        let _ = set_run_key(false);
+        return if ok || !on { Ok(()) } else { set_run_key(true) };
+    }
+    set_run_key(on)
+}
+
+/// Автозапуск из раздела Run (так ставит установщик) — перенести в задачу при входе: Best Start
+/// стартует сразу при входе в Windows, вместе с панелью задач, а не через несколько секунд после.
+pub fn migrate_autostart() {
+    if elevated() && run_key_set() && register_task_with(true) {
+        let _ = set_run_key(false);
+    }
+    AUTOSTART.store(0, std::sync::atomic::Ordering::Relaxed);
+    autostart_enabled();
+}
+
+fn set_run_key(on: bool) -> Result<(), String> {
     unsafe {
         let mut key = HKEY::default();
         RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).ok().map_err(|e| e.message())?;
@@ -339,7 +376,7 @@ impl Tray {
         d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         d.uCallbackMessage = self.callback;
         d.hIcon = self.icon;
-        copy(&mut d.szTip, "Best Start");
+        copy(&mut d.szTip, &format!("Best Start {VERSION}"));
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool();
     }
 
@@ -432,10 +469,10 @@ fn schtasks(args: &[&str]) -> Option<std::process::Output> {
 }
 
 /// Задача есть и запускает именно эту программу (архив могли перенести в другую папку).
-fn task_matches(exe: &std::path::Path) -> bool {
-    let Some(out) = schtasks(&["/Query", "/TN", TASK, "/XML"]) else { return false };
+fn task_text() -> Option<String> {
+    let out = schtasks(&["/Query", "/TN", TASK, "/XML"])?;
     if !out.status.success() {
-        return false;
+        return None;
     }
     let b = &out.stdout;
     let text = if b.len() > 1 && b.iter().skip(1).step_by(2).take(64).all(|&c| c == 0) {
@@ -444,8 +481,17 @@ fn task_matches(exe: &std::path::Path) -> bool {
     } else {
         String::from_utf8_lossy(b).into_owned()
     };
-    let text = text.to_lowercase();
+    Some(text.to_lowercase())
+}
+
+fn task_matches(exe: &std::path::Path) -> bool {
+    let Some(text) = task_text() else { return false };
     text.contains(&xml_escape(&exe.display().to_string()).to_lowercase()) && text.contains(FROM_TASK)
+}
+
+/// Задача запускает Best Start при входе в Windows.
+fn task_at_logon() -> bool {
+    task_text().is_some_and(|t| t.contains("<logontrigger"))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -454,7 +500,7 @@ fn xml_escape(s: &str) -> String {
 
 /// Задача по требованию: этого пользователя, с наивысшими правами, без ограничения по времени
 /// и без остановки от батареи (у задач по умолчанию — 3 дня и «только от сети»).
-fn task_xml(exe: &std::path::Path) -> String {
+fn task_xml(exe: &std::path::Path, logon: bool) -> String {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(d), Ok(u)) => format!("{d}\\{u}"),
         (_, Ok(u)) => u,
@@ -462,10 +508,13 @@ fn task_xml(exe: &std::path::Path) -> String {
     };
     let dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
     let user = xml_escape(&user);
+    // При входе — без задержки: меню готово так же быстро, как панель задач.
+    let triggers = if logon { format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>") } else { String::new() };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Best Start с правами администратора: меню открывается везде, и над играми и программами, запущенными от имени администратора. Запускается самим Best Start.</Description></RegistrationInfo>
+  {triggers}
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -493,18 +542,28 @@ fn task_xml(exe: &std::path::Path) -> String {
 pub const REGISTER_TASK: &str = "--register-task";
 
 /// Уже с правами: создать (или обновить) задачу планировщика для запуска без вопросов.
+/// Автозапуск, который уже был (в задаче или в разделе Run), сохраняется — уже в задаче.
 pub fn register_task() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let logon = task_at_logon() || run_key_set();
+    if register_task_with(logon) && logon {
+        let _ = set_run_key(false);
+    }
+}
+
+fn register_task_with(logon: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
     let path = std::env::temp_dir().join("BestStart-task.xml");
     let mut bytes = vec![0xFF, 0xFE];
-    for u in task_xml(&exe).encode_utf16() {
+    for u in task_xml(&exe, logon).encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
+    let mut ok = false;
     if std::fs::write(&path, bytes).is_ok() {
         let p = path.display().to_string();
-        let _ = schtasks(&["/Create", "/F", "/TN", TASK, "/XML", &p]);
+        ok = schtasks(&["/Create", "/F", "/TN", TASK, "/XML", &p]).is_some_and(|o| o.status.success());
         let _ = std::fs::remove_file(&path);
     }
+    ok
 }
 
 /// Сама программа с правами администратора: Windows спросит разрешение от имени Best Start.
@@ -586,14 +645,21 @@ pub fn fullscreen(hwnd: HWND) -> bool {
     }
 }
 
-/// Если на экране игра на весь экран, панель задач на её мониторе поднимаем наверх, как это делает
-/// обычный «Пуск». Возвращает поднятые панели, чтобы потом вернуть их на место.
-pub fn raise_taskbars() -> Vec<isize> {
-    let fg = unsafe { GetForegroundWindow() };
-    if !fullscreen(fg) {
+/// Если окно `fg` (игра на весь экран или окно без рамки) закрывает панель задач, эту панель
+/// поднимаем наверх, как это делает обычный «Пуск». Возвращает поднятые панели, чтобы потом
+/// вернуть их на место.
+pub fn raise_taskbars(fg: HWND) -> Vec<isize> {
+    if fg.is_invalid() {
         return Vec::new();
     }
-    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    let class = class_of(fg);
+    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return Vec::new();
+    }
+    let mut fr = RECT::default();
+    if unsafe { GetWindowRect(fg, &mut fr) }.is_err() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     unsafe {
         let mut bars = Vec::new();
@@ -606,18 +672,48 @@ pub fn raise_taskbars() -> Vec<isize> {
             after = Some(h);
         }
         for bar in bars {
-            if MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == mon {
-                let _ = SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let mut br = RECT::default();
+            if GetWindowRect(bar, &mut br).is_err() {
+                continue;
+            }
+            // Окно заходит на место панели задач — значит, закрывает её (обычное развёрнутое окно до неё не доходит).
+            let covers = fr.left < br.right && br.left < fr.right && fr.top < br.bottom && br.top < fr.bottom;
+            if covers || (fullscreen(fg) && MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)) {
                 out.push(bar.0 as isize);
             }
         }
     }
+    // Какие панели были опущены (не поверх всех): только их потом и опускаем обратно.
+    if let Ok(mut low) = WAS_LOW.lock() {
+        for &b in &out {
+            let ex = unsafe { GetWindowLongW(HWND(b as *mut _), GWL_EXSTYLE) } as u32;
+            if ex & WS_EX_TOPMOST.0 == 0 && !low.contains(&b) {
+                low.push(b);
+            }
+        }
+    }
+    reraise_taskbars(&out);
     out
+}
+
+static WAS_LOW: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+/// Поднять панели ещё раз: Проводник сам опускает их под игру, пока та на весь экран.
+pub fn reraise_taskbars(bars: &[isize]) {
+    for &b in bars {
+        let bar = HWND(b as *mut _);
+        unsafe {
+            let _ = ShowWindow(bar, SW_SHOWNA);
+            let _ = SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
 }
 
 /// Меню закрылось: панели, поднятые над игрой, — обратно (игра снова закроет их, как было).
 pub fn lower_taskbars(bars: &[isize]) {
-    for &b in bars {
+    let low = WAS_LOW.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    // Панель, которая и так была поверх всех (обычный рабочий стол), не трогаем.
+    for &b in bars.iter().filter(|b| low.contains(b)) {
         unsafe {
             let _ = SetWindowPos(HWND(b as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -629,3 +725,9 @@ pub fn now_ms() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }
+
+/// Номер выпуска: при сборке выпуска — его тег (BEST_START_VERSION), иначе версия из Cargo.toml.
+pub const VERSION: &str = match option_env!("BEST_START_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};

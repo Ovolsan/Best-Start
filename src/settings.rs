@@ -256,6 +256,9 @@ impl App {
         fixed(&mut v, Rect::xywh(CL, PAD - 2.0, inner - 44.0, ROW), Kind::Field, Some(Id::SearchField));
         fixed(&mut v, Rect::xywh(CR - 34.0, PAD - 2.0, 34.0, ROW), Kind::Button("\u{E711}".into(), false), Some(Id::Close));
         let searching = !p.search.text.trim().is_empty();
+        // Внизу полосы разделов — номер установленного выпуска.
+        let view_h = p.size.1 as f32 / p.scale.max(0.1);
+        fixed(&mut v, Rect::xywh(PAD, view_h - 30.0, NAV - PAD - 8.0, 20.0), Kind::Label(trf("Версия {}", &[&winutil::VERSION])), None);
         for (k, name) in CATS.iter().enumerate() {
             fixed(&mut v, Rect::xywh(8.0, TOP + 4.0 + k as f32 * 40.0, NAV - 16.0, 36.0), Kind::Nav(tr(name).into(), !searching && p.cat == k), Some(Id::Cat(k)));
         }
@@ -475,6 +478,10 @@ impl App {
                 tr("Мод Windhawk не найден. Без него касание кнопки «Пуск» пером или пальцем сначала откроет обычный «Пуск», и Best Start заменит его через мгновение. Чтобы не мелькало — поставьте мод или выберите свою картинку кнопки выше.")
             };
             label(v, y, mod_line.into(), 36.0);
+        });
+        block(6, tr("О программе"), "версия выпуск о программе обновление version about", &mut |v, y| {
+            header(v, y, tr("О программе"));
+            label(v, y, trf("Best Start, версия {}. Новые выпуски: github.com/Ovolsan/Best-Start/releases", &[&winutil::VERSION]), 36.0);
         });
         // 6 — Раскладка и файлы.
         block(6, tr("Раскладка и настройки в файле"), crate::lang::tr("раскладка сохранить загрузить файл экспорт импорт папка настроек резервная копия"), &mut |v, y| {

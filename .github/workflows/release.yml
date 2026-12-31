@@ -34,7 +34,8 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       - name: Сборка
-        run: cargo build --release --target "$TARGET"
+        # Номер выпуска попадает в программу: его видно в настройках.
+        run: BEST_START_VERSION="$TAG" cargo build --release --target "$TARGET"
 
       - name: Установщик
         run: |

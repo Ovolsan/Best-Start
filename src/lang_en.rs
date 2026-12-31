@@ -277,4 +277,10 @@ pub static EN: &[(&str, &str)] = &[
     ("Список программ пуст", "The app list is empty"),
     ("Ничего не нашлось. Enter — выполнить как команду", "Nothing found. Enter runs it as a command"),
     ("Ничего не нашлось", "Nothing found"),
+    ("Ярлыки наложены друг на друга (они красные). Разведите их, чтобы сохранить раскладку", "Shortcuts overlap (shown in red). Move them apart to save the layout"),
+    ("Красные ярлыки наложены друг на друга — разведите их, иначе раскладка не сохранится", "Red shortcuts overlap — move them apart, otherwise the layout will not be saved"),
+    ("Версия {}", "Version {}"),
+    ("О программе", "About"),
+    ("версия выпуск о программе обновление version about", "version release about update версия"),
+    ("Best Start, версия {}. Новые выпуски: github.com/Ovolsan/Best-Start/releases", "Best Start, version {}. New releases: github.com/Ovolsan/Best-Start/releases"),
 ];

@@ -398,8 +398,19 @@ impl App {
         for (_, g) in self.grips() {
             p.fill(g.inset(1.0), th.accent);
         }
+        let over = self.overlaps();
+        const RED: [f32; 4] = [0.93, 0.27, 0.27, 1.0];
         for (i, it) in self.items().iter().enumerate() {
             let r = Rect::xywh(it.x, it.y, it.w, it.h);
+            if over.get(i).copied().unwrap_or(false) {
+                // Наложен на другой ярлык — красный, пока не разведут.
+                p.fill(r, [RED[0], RED[1], RED[2], 0.28]);
+                p.stroke(r, RED, 2.0);
+                if Some(i) == self.sel {
+                    p.fill(self.handle_rect(it), RED);
+                }
+                continue;
+            }
             if Some(i) == self.sel {
                 p.stroke(r, th.accent, 1.5);
                 p.fill(self.handle_rect(it), th.accent);
@@ -413,10 +424,17 @@ impl App {
             }
         }
         let done = self.done_rect();
-        p.fill_round(done, self.radius(), th.accent);
-        p.text(crate::lang::tr("Готово"), done, &Text::new(12.0, on_accent(th)).center().bold(true));
         let hint = Rect { l: 24.0, r: done.l - 8.0, ..done };
-        p.text(crate::lang::tr("Тащите ярлыки и синие ручки по краям · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена"), hint, &Text::new(11.0, th.muted).h(Align::End));
+        if over.iter().any(|o| *o) {
+            // Пока ярлыки наложены, «Готово» не сохраняет.
+            p.fill_round(done, self.radius(), th.hover);
+            p.text(crate::lang::tr("Готово"), done, &Text::new(12.0, th.muted).center().bold(true));
+            p.text(crate::lang::tr("Красные ярлыки наложены друг на друга — разведите их, иначе раскладка не сохранится"), hint, &Text::new(11.0, RED).h(Align::End));
+        } else {
+            p.fill_round(done, self.radius(), th.accent);
+            p.text(crate::lang::tr("Готово"), done, &Text::new(12.0, on_accent(th)).center().bold(true));
+            p.text(crate::lang::tr("Тащите ярлыки и синие ручки по краям · правый щелчок или долгое касание — настройки · Ctrl+Z — отмена"), hint, &Text::new(11.0, th.muted).h(Align::End));
+        }
     }
 
     pub(crate) fn done_rect(&self) -> Rect {

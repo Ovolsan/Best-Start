@@ -45,6 +45,7 @@ pub(crate) const TIMER_DEACT: usize = 4;
 const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
 const TIMER_FLING: usize = 7;
+const TIMER_RAISE: usize = 9;
 const WM_APP_CARET: u32 = WM_APP + 21;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
@@ -323,6 +324,8 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         APP.with(|c| *c.borrow_mut() = Some(app));
         hooks::start(hwnd);
         crate::view::caret_thread(hwnd, WM_APP_CARET);
+        // Автозапуск через раздел Run (так ставит установщик) — в задачу при входе: запуск сразу при входе.
+        std::thread::spawn(winutil::migrate_autostart);
         hooks::refresh_start_rects();
         with_app(|a| {
             a.apply_settings();
@@ -624,9 +627,10 @@ impl App {
         // Окно показываем невидимым, рисуем кадр и только потом открываем глазу:
         // первый же видимый кадр — готовое меню, а не пустой серый прямоугольник.
         self.visible = true;
-        // Поверх игры на весь экран — показываем и панель задач, как обычный «Пуск».
+        // Поверх игры на весь экран — показываем и панель задач, как обычный «Пуск». Окно, которое было
+        // впереди до меню, запоминаем сейчас: потом впереди будет само меню.
         if self.raised_bars.is_empty() {
-            self.raised_bars = winutil::raise_taskbars();
+            self.raised_bars = winutil::raise_taskbars(unsafe { GetForegroundWindow() });
         }
         winutil::cloak(self.hwnd, true);
         unsafe {
@@ -642,6 +646,12 @@ impl App {
             let _ = SetFocus(Some(self.hwnd));
         }
         self.start_buttons_repaint();
+        if !self.raised_bars.is_empty() {
+            // Проводник опускает панель обратно под игру — поднимаем, пока меню открыто.
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_RAISE, 200, None);
+            }
+        }
         if self.apps_time.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
             self.load_apps();
         }
@@ -701,8 +711,34 @@ impl App {
         }
     }
 
+    /// Ярлыки этой страницы, наложенные на другие (рамки групп не считаются).
+    pub(crate) fn overlaps(&self) -> Vec<bool> {
+        let rects: Vec<Option<Rect>> = self.items().iter().map(|it| (!it.is_group()).then(|| Rect::xywh(it.x, it.y, it.w, it.h))).collect();
+        crate::geom::overlapping(&rects)
+    }
+
+    pub(crate) fn has_overlaps(&self) -> bool {
+        self.overlaps().into_iter().any(|o| o)
+    }
+
+    /// Выйти из правки. Ярлыки наложены — «Готово» не сохраняет и не выходит.
+    pub(crate) fn finish_edit(&mut self) {
+        if self.has_overlaps() {
+            self.toast(crate::lang::tr("Ярлыки наложены друг на друга (они красные). Разведите их, чтобы сохранить раскладку"));
+            return;
+        }
+        self.set_edit(false);
+    }
+
     pub(crate) fn set_edit(&mut self, on: bool) {
         self.cancel_press();
+        if !on && self.edit && self.has_overlaps() {
+            // Наложенные ярлыки не сохраняются: раскладка — как была до правки (последняя сохранённая).
+            let (l, _) = config::load(&self.dir);
+            self.layout = l;
+            self.page = self.page.min(self.layout.pages.len().saturating_sub(1));
+            self.apply_settings();
+        }
         self.edit = on;
         self.sel = None;
         self.search.clear();
@@ -769,6 +805,10 @@ impl App {
     // --- Сохранение и отмена ---------------------------------------------------------------
 
     fn save(&mut self) {
+        // В правке с наложенными ярлыками не сохраняем: сначала их нужно развести.
+        if self.edit && self.has_overlaps() {
+            return;
+        }
         if let Err(e) = config::save(&self.dir, &self.layout) {
             self.notify(&crate::lang::trf("Не удалось сохранить раскладку: {}", &[&e]));
         }
@@ -966,7 +1006,7 @@ impl App {
         let mut press = Press { id, item: None, list: None, drag: Drag::None, start: (x, y), mouse, moved: false, undo_saved: false, right: false, screen: self.ptr_screen };
         if self.edit {
             if self.done_rect().contains(x, y) {
-                self.set_edit(false);
+                self.finish_edit();
                 return;
             }
             let item = self.item_at(x, y);
@@ -1128,11 +1168,6 @@ impl App {
                 let ny = grid_snap(self, oy + dy).clamp(0.0, (s_h - h).max(0.0));
                 let (mx, my) = (nx - ox, ny - oy);
                 let list = list.clone();
-                // Ярлыки не наезжают друг на друга, а упираются (рамки групп не считаются).
-                let items = self.items();
-                let moving: Vec<Rect> = list.iter().filter_map(|&(j, x0, y0)| items.get(j).filter(|it| !it.is_group()).map(|it| Rect::xywh(x0, y0, it.w, it.h))).collect();
-                let others: Vec<Rect> = items.iter().enumerate().filter(|(j, it)| !it.is_group() && !list.iter().any(|m| m.0 == *j)).map(|(_, it)| Rect::xywh(it.x, it.y, it.w, it.h)).collect();
-                let (mx, my) = crate::geom::slide(&moving, &others, mx, my);
                 for (j, x0, y0) in list {
                     if let Some(it) = self.items_mut().get_mut(j) {
                         it.x = x0 + mx;
@@ -1146,13 +1181,6 @@ impl App {
                     let (ix, iy) = (self.items()[i].x, self.items()[i].y);
                     let nw = (grid_snap(self, ix + w0 + dx) - ix).max(16.0).min(s_w - ix);
                     let nh = (grid_snap(self, iy + h0 + dy) - iy).max(16.0).min(s_h - iy);
-                    let items = self.items();
-                    let (nw, nh) = if items[i].is_group() {
-                        (nw, nh)
-                    } else {
-                        let others: Vec<Rect> = items.iter().enumerate().filter(|(j, it)| *j != i && !it.is_group()).map(|(_, it)| Rect::xywh(it.x, it.y, it.w, it.h)).collect();
-                        crate::geom::slide_size(Rect::xywh(ix, iy, items[i].w, items[i].h), &others, nw, nh)
-                    };
                     let it = &mut self.items_mut()[i];
                     it.w = nw;
                     it.h = nh;
@@ -1556,7 +1584,7 @@ impl App {
                 } else if self.overlay_apps {
                     self.overlay_apps = false;
                 } else if self.edit {
-                    self.set_edit(false);
+                    self.finish_edit();
                 } else {
                     self.hide();
                     return true;
@@ -2044,8 +2072,7 @@ impl App {
                 if !self.visible {
                     self.show();
                 }
-                let e = !self.edit;
-                return self.set_edit(e);
+                return if self.edit { self.finish_edit() } else { self.set_edit(true) };
             }
             C_UNDO => return self.undo(),
             C_SETTINGS => {
@@ -2768,6 +2795,21 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 TIMER_FLING => {
                     with_app(|a| a.fling_tick());
+                }
+                TIMER_RAISE => {
+                    let busy = with_app(|a| {
+                        if a.visible && !a.raised_bars.is_empty() {
+                            winutil::reraise_taskbars(&a.raised_bars);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if busy != Some(false) {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_RAISE);
+                        }
+                    }
                 }
                 TIMER_WARM => {
                     unsafe {
