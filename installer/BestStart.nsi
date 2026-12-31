@@ -95,7 +95,7 @@ Section "Uninstall"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\windhawk-mod\best-start-hook.wh.cpp"
   RMDir "$INSTDIR\windhawk-mod"
-  Delete "$INSTDIR\StartButtons\Best-*.png"
+  Delete "$INSTDIR\StartButtons\*.png"
   RMDir "$INSTDIR\StartButtons"
   Delete "$INSTDIR\Uninstall.exe"
   ; Папку config с раскладкой не трогаем: она пригодится при новой установке.
