@@ -686,17 +686,37 @@ fn field_shift(p_w: impl Fn(&str) -> f32, f: &Field, inner_w: f32) -> f32 {
 }
 
 /// Поле ввода: текст, курсор, выделение всего текста, подсказка в пустом поле.
-static CARET_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use std::sync::atomic::{AtomicBool, Ordering as AOrd};
 
-/// Курсор только что двигали или печатали: показать его сразу, без мигания.
+/// Мигание курсора: отдельный поток раз в 530 мс (как в Windows) переключает видимость и просит
+/// меню перерисовать поля ввода. Не таймер окна: тот приходит последним в очереди сообщений
+/// и может не приходить вовсе, пока окно занято.
+static CARET_VIS: AtomicBool = AtomicBool::new(true);
+static CARET_SKIP: AtomicBool = AtomicBool::new(false);
+
+/// Курсор только что двигали или печатали: показать его сразу и не прятать в ближайший такт.
 pub fn caret_reset() {
-    CARET_FROM.store(crate::winutil::now_ms() as u64, std::sync::atomic::Ordering::Relaxed);
+    CARET_VIS.store(true, AOrd::Relaxed);
+    CARET_SKIP.store(true, AOrd::Relaxed);
 }
 
-/// Курсор виден в этой половине такта мигания (530 мс, как в Windows).
 pub fn caret_on() -> bool {
-    let t = crate::winutil::now_ms() as u64 - CARET_FROM.load(std::sync::atomic::Ordering::Relaxed).min(crate::winutil::now_ms() as u64);
-    (t / 530) % 2 == 0
+    CARET_VIS.load(AOrd::Relaxed)
+}
+
+/// Поток мигания: шлёт окну меню `msg` на каждый такт.
+pub fn caret_thread(main: windows::Win32::Foundation::HWND, msg: u32) {
+    let main = main.0 as isize;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(530));
+        if CARET_SKIP.swap(false, AOrd::Relaxed) {
+            continue;
+        }
+        CARET_VIS.fetch_xor(true, AOrd::Relaxed);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(main as *mut _)), msg, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+        }
+    });
 }
 
 pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radius: f32, focused: bool) {

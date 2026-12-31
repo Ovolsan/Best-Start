@@ -889,7 +889,7 @@ impl App {
                 // Фокус ушёл не в меню и не в настройки — закрываем и то и другое, как обычный «Пуск».
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     let to = HWND(lp.0 as *mut _);
-                    if !self.ours(to) && self.modal == 0 && !self.edit {
+                    if !self.ours(to) && self.modal == 0 && !self.edit && !self.holding() {
                         self.hide();
                         return Some(LRESULT(0));
                     }

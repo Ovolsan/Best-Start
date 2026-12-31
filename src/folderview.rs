@@ -511,7 +511,7 @@ impl App {
                     if to == self.hwnd {
                         // Щелчок по меню — папка закрывается, меню остаётся.
                         self.close_folder_quiet();
-                    } else if !self.ours(to) && self.modal == 0 && !self.edit {
+                    } else if !self.ours(to) && self.modal == 0 && !self.edit && !self.holding() {
                         self.close_folder_quiet();
                         self.hide();
                     }

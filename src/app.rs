@@ -41,11 +41,11 @@ const TIMER_HOLD: usize = 1;
 const TIMER_TOAST: usize = 2;
 /// Список программ пришёл, пока открыто меню или идёт нажатие: применить чуть позже.
 const TIMER_APPS: usize = 3;
-const TIMER_DEACT: usize = 4;
+pub(crate) const TIMER_DEACT: usize = 4;
 const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
 const TIMER_FLING: usize = 7;
-pub(crate) const TIMER_CARET: usize = 8;
+const WM_APP_CARET: u32 = WM_APP + 21;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
 /// Значок в трее: показать всегда (не переключать).
@@ -230,6 +230,8 @@ pub struct App {
     pub(crate) start_btns: Vec<crate::startbtn::Btn>,
     pub(crate) start_img: Option<(String, crate::gfx::Bgra)>,
     pub(crate) start_poller: bool,
+    /// До этого времени (мс, winutil::now_ms) уход фокуса не закрывает меню.
+    pub(crate) focus_grace_until: f64,
 }
 
 /// Уже запущено: повторный запуск открывает меню (можно закрепить программу на панели задач).
@@ -320,6 +322,7 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         let app = App::new(hwnd, dir, allow)?;
         APP.with(|c| *c.borrow_mut() = Some(app));
         hooks::start(hwnd);
+        crate::view::caret_thread(hwnd, WM_APP_CARET);
         hooks::refresh_start_rects();
         with_app(|a| {
             a.apply_settings();
@@ -399,6 +402,7 @@ impl App {
             start_btns: Vec::new(),
             start_img: None,
             start_poller: false,
+            focus_grace_until: 0.0,
         };
         if !config::layout_path(&app.dir).exists() {
             app.save();
@@ -636,8 +640,6 @@ impl App {
         winutil::force_foreground(self.hwnd);
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
-            // Мигающий курсор в полях ввода.
-            let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
         self.start_buttons_repaint();
         if self.apps_time.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
@@ -667,7 +669,6 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD);
-            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
         }
         self.stop_fling();
         self.start_buttons_repaint();
@@ -1382,6 +1383,12 @@ impl App {
         self.keep_until.is_some_and(|t| Instant::now() < t)
     }
 
+    /// Уход фокуса сейчас не повод закрываться: после запуска с «не закрывать», пока идёт пипетка
+    /// и чуть-чуть после неё (касание пальцем отдаёт фокус не сразу туда, куда надо).
+    pub(crate) fn holding(&self) -> bool {
+        self.keeping() || self.picker.as_ref().is_some_and(|p| p.eyedrop.is_some()) || winutil::now_ms() < self.focus_grace_until
+    }
+
     /// Пока идёт запуск, новое окно программы забирает фокус — возвращаем его меню (один раз на окно).
     fn keep_tick(&mut self) {
         if !self.visible || !self.keeping() {
@@ -1511,10 +1518,7 @@ impl App {
 
     /// Курсор в полях ввода мигает: перерисовываем окна, где сейчас набирают текст.
     fn caret_tick(&mut self) {
-        if !self.visible {
-            return;
-        }
-        if self.input.is_some() || !self.search.is_empty() {
+        if self.visible && (self.input.is_some() || !self.search.is_empty()) {
             self.render();
         }
         if self.panel.as_ref().is_some_and(|p| p.has_focus()) {
@@ -2638,6 +2642,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             with_app(|a| a.apps_loaded());
             return LRESULT(0);
         }
+        WM_APP_CARET => {
+            with_app(|a| a.caret_tick());
+            return LRESULT(0);
+        }
         crate::startbtn::WM_APP_BARS => {
             with_app(|a| a.start_buttons_sync());
             return LRESULT(0);
@@ -2677,7 +2685,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                     // В режиме правки меню не закрывается: можно перетаскивать файлы из Проводника.
                     // Сразу после запуска с «не закрывать» фокус уходит к новой программе — это не повод закрываться.
-                    if a.modal == 0 && !a.edit && !a.keeping() {
+                    if a.modal == 0 && !a.edit && !a.holding() {
                         a.hide();
                     }
                 });
@@ -2692,7 +2700,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_APP_DEACTIVATE => {
             let busy = with_app(|a| {
                 let fg = unsafe { GetForegroundWindow() };
-                if a.visible && a.modal == 0 && !a.edit && !a.keeping() && !a.ours(fg) {
+                if a.visible && a.modal == 0 && !a.edit && !a.holding() && !a.ours(fg) {
                     a.hide();
                 }
             });
@@ -2760,9 +2768,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 TIMER_FLING => {
                     with_app(|a| a.fling_tick());
-                }
-                TIMER_CARET => {
-                    with_app(|a| a.caret_tick());
                 }
                 TIMER_WARM => {
                     unsafe {

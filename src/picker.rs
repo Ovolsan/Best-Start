@@ -654,7 +654,7 @@ impl App {
                 // Фокус ушёл не в наши окна — как и меню, закрываемся (без изменений).
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     let to = HWND(lp.0 as *mut _);
-                    if !self.ours(to) && self.modal == 0 && !self.edit {
+                    if !self.ours(to) && self.modal == 0 && !self.edit && !self.holding() {
                         self.hide();
                         return Some(LRESULT(0));
                     }
@@ -691,13 +691,25 @@ impl App {
     }
 
     fn stop_eyedrop(&mut self, pick: Option<[f32; 4]>) {
+        // Сначала фокус — окну цвета, и только потом убираем пипетку: если убрать активное окно
+        // первым, Windows (особенно после касания пальцем) отдаёт фокус чужому окну, и меню закрывается.
+        self.focus_grace_until = winutil::now_ms() + 1500.0;
         let Some(p) = &mut self.picker else { return };
-        if let Some(d) = p.eyedrop.take() {
+        let hwnd = p.hwnd;
+        let d = p.eyedrop.take();
+        p.peek = None;
+        winutil::force_foreground(hwnd);
+        if let Some(d) = d {
+            unsafe {
+                let _ = ShowWindow(d.hwnd, SW_HIDE);
+            }
             d.close();
         }
-        p.peek = None;
-        let hwnd = p.hwnd;
         winutil::force_foreground(hwnd);
+        unsafe {
+            // Через 1,6 с — проверить ещё раз: если фокус всё же ушёл к другой программе, закрыться как обычно.
+            let _ = SetTimer(Some(self.hwnd), crate::app::TIMER_DEACT, 1600, None);
+        }
         if let Some(c) = pick {
             let p = self.picker.as_mut().unwrap();
             let a = p.alpha;
