@@ -302,7 +302,7 @@ impl App {
         let pages = self.layout.pages.len();
         if pages > 1 {
             for (i, r) in self.page_dots().into_iter().enumerate() {
-                p.ellipse(r, if i == self.page { th.accent } else { th.line });
+                p.ellipse(r, if i == self.page { accent_text(&th) } else { th.line });
             }
         }
         if let Some((msg, _)) = &self.toast {
@@ -333,7 +333,7 @@ impl App {
     fn paint_search(&self, p: &Painter, th: &Theme, r: Rect, hint: &str) {
         let rad = if self.layout.settings.style == Style::Material { r.h() / 2.0 } else { self.radius().min(r.h() / 2.0) };
         p.fill_round(r, rad, th.field);
-        p.stroke_round(r, rad, if self.search.is_empty() { th.line } else { th.accent }, 1.0);
+        p.stroke_round(r, rad, if self.search.is_empty() { th.line } else { accent_text(&th) }, 1.0);
         let g = Rect { r: r.l + r.h(), ..r };
         p.glyph('\u{E721}', g, 14.0, th.muted);
         let tr = Rect { l: g.r - 6.0, ..r };
@@ -394,9 +394,9 @@ impl App {
 
     fn paint_edit(&self, p: &Painter, th: &Theme) {
         let s = &self.layout.settings;
-        p.dashed(Rect::xywh(0.0, 0.0, s.width, s.height), th.accent, 2.0);
+        p.dashed(Rect::xywh(0.0, 0.0, s.width, s.height), accent_text(&th), 2.0);
         for (_, g) in self.grips() {
-            p.fill(g.inset(1.0), th.accent);
+            p.fill(g.inset(1.0), accent_text(&th));
         }
         let over = self.overlaps();
         const RED: [f32; 4] = [0.93, 0.27, 0.27, 1.0];
@@ -412,11 +412,11 @@ impl App {
                 continue;
             }
             if Some(i) == self.sel {
-                p.stroke(r, th.accent, 1.5);
-                p.fill(self.handle_rect(it), th.accent);
+                p.stroke(r, accent_text(&th), 1.5);
+                p.fill(self.handle_rect(it), accent_text(&th));
                 if self.has_label(it) {
                     if let (_, Some(l)) = parts(it, self.label_size(it), true) {
-                        p.dashed(l, [th.accent[0], th.accent[1], th.accent[2], 0.7], 1.0);
+                        p.dashed(l, { let a = accent_text(&th); [a[0], a[1], a[2], 0.7] }, 1.0);
                     }
                 }
             } else {
@@ -453,7 +453,8 @@ impl App {
             Style::Tiles | Style::Rounded => Some(th.panel),
             Style::Material => Some(mix(th.bg, th.accent, 0.14)),
             Style::Glass => Some([1.0, 1.0, 1.0, 0.07]),
-            Style::Metro => Some(mix(th.accent, [0.0, 0.0, 0.0, 1.0], 0.25)),
+            // Плитки Metro — ровно цвета акцента (раньше на четверть темнее: акцент и фон не совпадали).
+            Style::Metro => Some(th.accent),
         }
     }
 
@@ -622,7 +623,7 @@ impl App {
                     p.fill_round(r, rad, th.active);
                 } else if Some(i) == kb {
                     p.fill_round(r, rad, th.active);
-                    p.fill(Rect { r: r.l + 2.0, t: r.t + 6.0, b: r.b - 6.0, ..r }, th.accent);
+                    p.fill(Rect { r: r.l + 2.0, t: r.t + 6.0, b: r.b - 6.0, ..r }, accent_text(&th));
                 } else if Some(i) == hover {
                     p.fill_round(r, rad, th.hover);
                 }
@@ -740,14 +741,15 @@ pub fn caret_thread(main: windows::Win32::Foundation::HWND, msg: u32) {
 pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radius: f32, focused: bool) {
     if radius > 0.0 {
         p.fill_round(r, radius, th.field);
-        p.stroke_round(r, radius, if focused { th.accent } else { th.line }, 1.0);
+        p.stroke_round(r, radius, if focused { accent_text(th) } else { th.line }, 1.0);
     }
     let inner = Rect { l: r.l + FIELD_PAD, r: r.r - FIELD_PAD, ..r };
     let t = Text::new(FIELD_TEXT, th.text).full();
     if f.is_empty() {
         p.text(hint, inner, &Text::new(FIELD_TEXT, th.muted));
+        // Курсор — цветом текста, как в Windows: цвет акцента может совпадать с фоном поля.
         if focused && caret_on() {
-            p.line(inner.l, r.t + 8.0, inner.l, r.b - 8.0, th.accent, 1.0);
+            p.line(inner.l + 0.5, r.t + 8.0, inner.l + 0.5, r.b - 8.0, th.text, 1.5);
         }
         return;
     }
@@ -756,12 +758,12 @@ pub fn paint_field(p: &Painter, th: &Theme, r: Rect, f: &Field, hint: &str, radi
     p.clip(Rect { l: r.l + 2.0, r: r.r - 2.0, ..r }, |p| {
         if f.all {
             let w = gfx.text_width(&f.text, &t);
-            p.fill(Rect { l: inner.l - shift, r: inner.l - shift + w, t: r.t + 6.0, b: r.b - 6.0 }, [th.accent[0], th.accent[1], th.accent[2], 0.35]);
+            p.fill(Rect { l: inner.l - shift, r: inner.l - shift + w, t: r.t + 6.0, b: r.b - 6.0 }, { let a = accent_text(&th); [a[0], a[1], a[2], 0.35] });
         }
         p.text(&f.text, Rect { l: inner.l - shift, r: inner.r + 10_000.0, ..inner }, &t);
         if focused && caret_on() {
             let cx = inner.l - shift + gfx.text_width(f.before_caret(), &t) + 0.5;
-            p.line(cx, r.t + 8.0, cx, r.b - 8.0, th.accent, 1.0);
+            p.line(cx, r.t + 8.0, cx, r.b - 8.0, th.text, 1.5);
         }
     });
 }

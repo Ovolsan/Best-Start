@@ -46,6 +46,7 @@ const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
 const TIMER_FLING: usize = 7;
 const TIMER_RAISE: usize = 9;
+const TIMER_SUPPORT: usize = 10;
 const WM_APP_CARET: u32 = WM_APP + 21;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
@@ -233,6 +234,10 @@ pub struct App {
     pub(crate) start_poller: bool,
     /// До этого времени (мс, winutil::now_ms) уход фокуса не закрывает меню.
     pub(crate) focus_grace_until: f64,
+    /// Игра на весь экран, которую на время меню пометили для Проводника «не на весь экран».
+    rude: Option<isize>,
+    /// Плашка «Поддержать автора».
+    pub(crate) support: Option<crate::support::Banner>,
 }
 
 /// Уже запущено: повторный запуск открывает меню (можно закрепить программу на панели задач).
@@ -305,7 +310,8 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         let wc4 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::wnd_proc), lpszClassName: crate::picker::CLASS, ..wc };
         let wc5 = WNDCLASSEXW { lpfnWndProc: Some(crate::picker::drop_proc), lpszClassName: crate::picker::DROP_CLASS, hCursor: LoadCursorW(None, IDC_CROSS)?, ..wc };
         let wc6 = WNDCLASSEXW { lpfnWndProc: Some(crate::startbtn::wnd_proc), lpszClassName: crate::startbtn::CLASS, ..wc };
-        if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 || RegisterClassExW(&wc6) == 0 {
+        let wc7 = WNDCLASSEXW { lpfnWndProc: Some(crate::support::wnd_proc), lpszClassName: crate::support::CLASS, ..wc };
+        if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 || RegisterClassExW(&wc6) == 0 || RegisterClassExW(&wc7) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
@@ -326,6 +332,8 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         crate::view::caret_thread(hwnd, WM_APP_CARET);
         // Автозапуск через раздел Run (так ставит установщик) — в задачу при входе: запуск сразу при входе.
         std::thread::spawn(winutil::migrate_autostart);
+        // Просьба о поддержке: проверка через минуту после запуска и дальше раз в 10 минут.
+        let _ = SetTimer(Some(hwnd), TIMER_SUPPORT, 60_000, None);
         hooks::refresh_start_rects();
         with_app(|a| {
             a.apply_settings();
@@ -406,6 +414,8 @@ impl App {
             start_img: None,
             start_poller: false,
             focus_grace_until: 0.0,
+            rude: None,
+            support: None,
         };
         if !config::layout_path(&app.dir).exists() {
             app.save();
@@ -630,7 +640,9 @@ impl App {
         // Поверх игры на весь экран — показываем и панель задач, как обычный «Пуск». Окно, которое было
         // впереди до меню, запоминаем сейчас: потом впереди будет само меню.
         if self.raised_bars.is_empty() {
-            self.raised_bars = winutil::raise_taskbars(unsafe { GetForegroundWindow() });
+            let fg = unsafe { GetForegroundWindow() };
+            self.rude = winutil::taskbar_over_fullscreen(fg);
+            self.raised_bars = winutil::raise_taskbars(fg);
         }
         winutil::cloak(self.hwnd, true);
         unsafe {
@@ -673,6 +685,9 @@ impl App {
         self.visible = false;
         let bars = std::mem::take(&mut self.raised_bars);
         winutil::lower_taskbars(&bars);
+        if let Some(fg) = self.rude.take() {
+            winutil::taskbar_back(fg);
+        }
         self.input = None;
         self.press = None;
         self.hidden_at = Some(Instant::now());
@@ -1544,6 +1559,40 @@ impl App {
 
     // --- Клавиатура -----------------------------------------------------------------------
 
+    /// Стрелки в правке: выбранный ярлык (группа — вместе с содержимым) на один шаг сетки,
+    /// с Shift — на одну точку.
+    fn nudge(&mut self, k: VIRTUAL_KEY, fine: bool) {
+        let Some(i) = self.sel.filter(|&i| i < self.items().len()) else { return };
+        let grid = self.layout.settings.grid;
+        let step = if fine || grid <= 0.0 { 1.0 } else { grid };
+        let (dx, dy) = match k {
+            VK_LEFT => (-step, 0.0),
+            VK_RIGHT => (step, 0.0),
+            VK_UP => (0.0, -step),
+            _ => (0.0, step),
+        };
+        let (s_w, s_h) = (self.layout.settings.width, self.layout.settings.height);
+        let it = self.items()[i].clone();
+        let nx = (it.x + dx).clamp(0.0, (s_w - it.w).max(0.0));
+        let ny = (it.y + dy).clamp(0.0, (s_h - it.h).max(0.0));
+        let (mx, my) = (nx - it.x, ny - it.y);
+        if mx == 0.0 && my == 0.0 {
+            return;
+        }
+        let mut moving = vec![i];
+        if let Kind::Group { move_contents: true } = it.kind {
+            moving.extend((0..self.items().len()).filter(|&j| j != i && !self.items()[j].is_group() && self.items()[j].inside(&it)));
+        }
+        self.snapshot();
+        for j in moving {
+            let o = &mut self.items_mut()[j];
+            o.x += mx;
+            o.y += my;
+        }
+        self.save();
+        self.render();
+    }
+
     /// Курсор в полях ввода мигает: перерисовываем окна, где сейчас набирают текст.
     fn caret_tick(&mut self) {
         if self.visible && (self.input.is_some() || !self.search.is_empty()) {
@@ -1595,6 +1644,11 @@ impl App {
                     return false;
                 }
                 self.enter(ctrl && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                return true;
+            }
+            k @ (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) if self.edit && self.sel.is_some() => {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                self.nudge(k, shift);
                 return true;
             }
             VK_DOWN if !self.search.is_empty() => self.kb += 1,
@@ -2795,6 +2849,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 TIMER_FLING => {
                     with_app(|a| a.fling_tick());
+                }
+                TIMER_SUPPORT => {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_SUPPORT, 600_000, None);
+                    }
+                    with_app(|a| a.support_check());
                 }
                 TIMER_RAISE => {
                     let busy = with_app(|a| {

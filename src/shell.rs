@@ -296,6 +296,15 @@ pub fn open_location(path: &str) {
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
 }
 
+/// Открыть адрес в браузере пользователя. Best Start работает с правами администратора, а браузер
+/// должен открыться с обычными правами — как из «Пуска», через Проводник.
+pub fn open_url(url: &str) {
+    if crate::winutil::elevated() && run_as_user(url, "", "", 1).is_ok() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{url}\"")).spawn();
+}
+
 pub fn open_in_explorer(target: &str) {
     let item = crate::config::expand_env(target);
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{item}\"")).spawn();

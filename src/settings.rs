@@ -24,7 +24,7 @@ const CR: f32 = W - 16.0;
 const TOP: f32 = 56.0;
 
 /// Разделы настроек.
-const CATS: [&str; 7] = ["Оформление", "Цвета и фон", "Шрифт и подписи", "Меню", "Поведение", "Windows и «Пуск»", "Раскладка и файлы"];
+const CATS: [&str; 8] = ["Оформление", "Цвета и фон", "Шрифт и подписи", "Меню", "Поведение", "Windows и «Пуск»", "Раскладка и файлы", "О программе"];
 const LANGS: [(&str, &str); 3] = [("", "Как в Windows"), ("ru", "Русский"), ("en", "English")];
 const FITS: [(crate::config::Fit, &str); 3] = [(crate::config::Fit::Cover, "Заполнить"), (crate::config::Fit::Contain, "Вписать"), (crate::config::Fit::Stretch, "Растянуть")];
 
@@ -93,7 +93,14 @@ enum Id {
     BgClear,
     BgFit(usize),
     BgOpacity(i32),
+    MyStyle(usize),
+    MyStyleDel(usize),
+    SaveStyle,
+    Url(usize),
 }
+
+/// Ссылки в «О программе».
+const URLS: [&str; 3] = ["https://github.com/Ovolsan/Best-Start", "https://github.com/Ovolsan/Best-Start/releases", "https://www.patreon.com/cw/Ovolya"];
 
 enum Kind {
     Header(String),
@@ -349,6 +356,17 @@ impl App {
         block(0, tr("Шаблон оформления"), crate::lang::tr("стиль windows 11 плитки скруглённые material md3 стекло metro цветные дизайн тема"), &mut |v, y| {
             header(v, y, tr("Шаблон оформления"));
             buttons(v, y, Style::ALL.iter().enumerate().map(|(k, st)| (tr(st.name()).to_string(), s.style == *st, Id::Style(k))).collect());
+            // Свои стили: каждый — кнопка и «×» рядом, чтобы удалить.
+            if !self.state.styles.is_empty() {
+                label(v, y, tr("Мои стили").into(), 18.0);
+                let mut row = Vec::new();
+                for (k, st) in self.state.styles.iter().enumerate() {
+                    row.push((st.name.clone(), false, Id::MyStyle(k)));
+                    row.push(("×".to_string(), false, Id::MyStyleDel(k)));
+                }
+                buttons(v, y, row);
+            }
+            buttons(v, y, vec![(tr("Сохранить текущий стиль").into(), false, Id::SaveStyle)]);
         });
         block(0, tr("Отступ между плитками"), crate::lang::tr("воздух промежуток расстояние плитки зазор"), &mut |v, y| {
             stepper(v, y, tr("Отступ между плитками"), format!("{}", self.tile_gap()), Id::TileGap(-1), Id::TileGap(1));
@@ -479,9 +497,15 @@ impl App {
             };
             label(v, y, mod_line.into(), 36.0);
         });
-        block(6, tr("О программе"), "версия выпуск о программе обновление version about", &mut |v, y| {
-            header(v, y, tr("О программе"));
-            label(v, y, trf("Best Start, версия {}. Новые выпуски: github.com/Ovolsan/Best-Start/releases", &[&winutil::VERSION]), 36.0);
+        // 7 — О программе.
+        block(7, tr("О программе"), "версия выпуск о программе обновление github поддержка автор patreon version about support", &mut |v, y| {
+            header(v, y, "Best Start");
+            label(v, y, trf("Версия {}", &[&winutil::VERSION]), 18.0);
+            label(v, y, tr("Лёгкое меню «Пуск» для Windows 11 со свободной раскладкой. Бесплатное, без рекламы и слежки.").into(), 36.0);
+            buttons(v, y, vec![(tr("Страница на GitHub").into(), false, Id::Url(0)), (tr("Все выпуски").into(), false, Id::Url(1))]);
+            header(v, y, tr("Поддержать автора"));
+            label(v, y, tr("Если Best Start вам помогает, поддержите автора на Patreon: это помогает выпускать обновления.").into(), 36.0);
+            buttons(v, y, vec![("Patreon".into(), false, Id::Url(2))]);
         });
         // 6 — Раскладка и файлы.
         block(6, tr("Раскладка и настройки в файле"), crate::lang::tr("раскладка сохранить загрузить файл экспорт импорт папка настроек резервная копия"), &mut |v, y| {
@@ -1089,6 +1113,33 @@ impl App {
             Id::StartPick => self.panel_command(crate::app::PanelCmd::StartButton),
             Id::StartFolder => self.panel_command(crate::app::PanelCmd::StartFolder),
             Id::BgPick => self.panel_command(crate::app::PanelCmd::Background),
+            Id::SaveStyle => {
+                let mut n = self.state.styles.len() + 1;
+                let name = loop {
+                    let name = trf("Мой стиль {}", &[&n]);
+                    if !self.state.styles.iter().any(|s| s.name == name) {
+                        break name;
+                    }
+                    n += 1;
+                };
+                self.state.styles.push(crate::config::SavedStyle::take(name.clone(), &self.layout));
+                crate::config::save_state(&self.dir, &self.state);
+                self.toast(&trf("Сохранено: {}", &[&name]));
+            }
+            Id::MyStyle(k) => {
+                let Some(st) = self.state.styles.get(k).cloned() else { return };
+                self.change(|a| st.apply(&mut a.layout));
+                if let Some(p) = &self.panel {
+                    winutil::style_window(p.hwnd, self.th().line, winutil::Backdrop::None, self.layout.settings.style.round_window());
+                }
+            }
+            Id::MyStyleDel(k) => {
+                if k < self.state.styles.len() {
+                    self.state.styles.remove(k);
+                    crate::config::save_state(&self.dir, &self.state);
+                }
+            }
+            Id::Url(k) => crate::shell::open_url(URLS[k]),
             Id::BgClear => self.change(|a| a.layout.settings.bg_image.clear()),
             Id::BgFit(k) => self.change(|a| a.layout.settings.bg_fit = FITS[k].0),
             Id::BgOpacity(d) => self.change(|a| {

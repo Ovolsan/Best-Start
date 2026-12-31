@@ -731,3 +731,72 @@ pub const VERSION: &str = match option_env!("BEST_START_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+// --- Панель задач и «грубые» окна --------------------------------------------------------
+//
+// Прячет панель задач под игрой не сама панель, а «диспетчер грубых окон» Проводника
+// (twinui CGlobalRudeWindowManager): если самое верхнее окно на мониторе — из его списка окон
+// на весь экран, панель теряет «поверх всех». Список пополняется сообщениями оболочки
+// (HSHELL 0x35 — окно вошло в полноэкранный режим, 0x36 — вышло), пересчёт — по сообщениям
+// оболочки, а окна со свойством NonRudeHWND он не считает. Так устроено по разбору
+// RudeWindowFixer (github.com/dechamps/RudeWindowFixer); это не документировано Microsoft.
+// Поэтому, пока открыто меню, игра помечается «не грубой» и выводится из списка, а после
+// закрытия меню всё возвращается как было.
+
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+const HSHELL_FULLSCREEN_ENTER: usize = 0x35;
+const HSHELL_FULLSCREEN_EXIT: usize = 0x36;
+const HSHELL_MONITORCHANGED: usize = 16;
+
+fn shell_broadcast(wp: usize, lp: isize) {
+    use windows::Win32::System::StationsAndDesktops::*;
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+        if msg == 0 {
+            return;
+        }
+        let mut to = BSM_APPLICATIONS.0;
+        let _ = BroadcastSystemMessageW(BSF_POSTMESSAGE | BSF_IGNORECURRENTTASK, Some(&mut to as *mut u32 as *mut BROADCAST_SYSTEM_MESSAGE_INFO), msg, WPARAM(wp), LPARAM(lp));
+    }
+}
+
+/// Меню открывается над окном `fg` на весь экран: Проводник перестаёт прятать под ним панель задач.
+/// Возвращает окно, которое пометили (чтобы потом вернуть как было).
+pub fn taskbar_over_fullscreen(fg: HWND) -> Option<isize> {
+    if !fullscreen(fg) {
+        return None;
+    }
+    unsafe {
+        if GetPropW(fg, NON_RUDE).0.is_null() {
+            let _ = SetPropW(fg, NON_RUDE, Some(HANDLE(-1isize as *mut _)));
+        } else {
+            // Уже помечено кем-то другим — ничего не меняем и потом не снимаем.
+            return None;
+        }
+    }
+    shell_broadcast(HSHELL_FULLSCREEN_EXIT, fg.0 as isize);
+    shell_broadcast(HSHELL_MONITORCHANGED, 0);
+    Some(fg.0 as isize)
+}
+
+/// Меню закрылось: окно снова «на весь экран» для Проводника, панель уходит под него.
+pub fn taskbar_back(fg: isize) {
+    let h = HWND(fg as *mut _);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return;
+        }
+        let _ = RemovePropW(h, NON_RUDE);
+    }
+    if fullscreen(h) {
+        shell_broadcast(HSHELL_FULLSCREEN_ENTER, fg);
+    }
+    shell_broadcast(HSHELL_MONITORCHANGED, 0);
+}
+
+/// Своё окно на весь экран (пипетка): Проводник не прячет из-за него панель задач.
+pub fn mark_non_rude(h: HWND) {
+    unsafe {
+        let _ = SetPropW(h, NON_RUDE, Some(HANDLE(-1isize as *mut _)));
+    }
+}

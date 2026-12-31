@@ -541,6 +541,69 @@ pub struct State {
     pub recent_colors: Vec<String>,
     /// Сохранённые цвета.
     pub saved_colors: Vec<String>,
+    /// Свои стили оформления, сохранённые из окна настроек.
+    pub styles: Vec<SavedStyle>,
+    /// Просьба поддержать автора: когда впервые запустили (мс с 1970), когда показать снова, «никогда».
+    pub support_first: u64,
+    pub support_next: u64,
+    pub support_never: bool,
+}
+
+/// Свой стиль: шаблон, цвета, фон, шрифт и размеры — всё, что относится к виду, без ярлыков.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct SavedStyle {
+    pub name: String,
+    pub style: Style,
+    pub theme: Theme,
+    pub backdrop: Backdrop,
+    pub opacity: u8,
+    pub font: String,
+    pub label_size: f32,
+    pub folder_font: f32,
+    pub tile_gap: f32,
+    pub bg_image: String,
+    pub bg_fit: Fit,
+    pub bg_image_opacity: f32,
+}
+
+impl SavedStyle {
+    pub fn take(name: String, l: &Layout) -> SavedStyle {
+        let s = &l.settings;
+        SavedStyle {
+            name,
+            style: s.style,
+            theme: l.theme.clone(),
+            backdrop: s.backdrop,
+            opacity: s.opacity,
+            font: s.font.clone(),
+            label_size: s.label_size,
+            folder_font: s.folder_font,
+            tile_gap: s.tile_gap,
+            bg_image: s.bg_image.clone(),
+            bg_fit: s.bg_fit,
+            bg_image_opacity: s.bg_image_opacity,
+        }
+    }
+
+    pub fn apply(&self, l: &mut Layout) {
+        let s = &mut l.settings;
+        s.style = self.style;
+        l.theme = self.theme.clone();
+        s.backdrop = self.backdrop;
+        s.opacity = self.opacity.max(30);
+        if !self.font.is_empty() {
+            s.font = self.font.clone();
+        }
+        if self.label_size > 0.0 {
+            s.label_size = self.label_size;
+        }
+        s.folder_font = self.folder_font;
+        s.tile_gap = self.tile_gap;
+        s.bg_image = self.bg_image.clone();
+        s.bg_fit = self.bg_fit;
+        s.bg_image_opacity = if self.bg_image_opacity > 0.0 { self.bg_image_opacity } else { 1.0 };
+    }
 }
 
 pub fn layout_path(dir: &Path) -> PathBuf {
@@ -727,6 +790,12 @@ mod tests {
         let mut l = Layout::default();
         l.settings.width = 999.0;
         let st = State { recent_colors: vec!["#123456".into()], ..Default::default() };
+        // Свой стиль возвращает вид как был.
+        let saved = SavedStyle::take("x".into(), &l);
+        let mut l2 = Layout::default();
+        l2.settings.font = "Other".into();
+        saved.apply(&mut l2);
+        assert_eq!(l2.settings.font, l.settings.font);
         let all = parse_backup(&backup_text(&l, &st, true)).unwrap();
         assert_eq!(all.settings.unwrap().width, 999.0);
         assert_eq!(all.recent_colors, vec!["#123456".to_string()]);

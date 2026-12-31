@@ -16,6 +16,7 @@ mod menus;
 mod picker;
 mod settings;
 mod startbtn;
+mod support;
 mod shell;
 mod view;
 mod winutil;

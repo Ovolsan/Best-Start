@@ -46,6 +46,8 @@ pub struct Picker {
     pub hex: Field,
     pub hex_focus: bool,
     pub drag: Option<Part>,
+    /// Нажали на «Пипетку»: пипетка включится, когда палец, перо или кнопку мыши отпустят.
+    eyedrop_armed: bool,
     pub hwnd: HWND,
     target: Option<Target>,
     scale: f32,
@@ -158,7 +160,7 @@ impl App {
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
         let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, &windows::core::HSTRING::from(crate::lang::tr("Best Start — цвет")), WS_POPUP, 0, 0, 340, 500, Some(self.hwnd), None, hinst, None) }) else { return };
         winutil::style_window(hwnd, self.th().line, winutil::Backdrop::None, self.layout.settings.style.round_window());
-        let mut p = Picker { what, hsv: [0.0, 0.0, 0.0], alpha: 1.0, hex: Field::new(String::new()), hex_focus: false, drag: None, hwnd, target: None, scale: self.scale, moving: None, eyedrop: None, peek: None, ptr: POINT::default() };
+        let mut p = Picker { what, hsv: [0.0, 0.0, 0.0], alpha: 1.0, hex: Field::new(String::new()), hex_focus: false, drag: None, eyedrop_armed: false, hwnd, target: None, scale: self.scale, moving: None, eyedrop: None, peek: None, ptr: POINT::default() };
         p.set(c);
         p.sync_hex();
         self.snapshot();
@@ -382,7 +384,9 @@ impl App {
             return self.picker_close(false);
         }
         if g.eyedrop.contains(x, y) {
-            return self.start_eyedrop();
+            // Не сразу: пока палец ещё на кнопке, новое окно под ним сбивает Windows с толку.
+            self.picker.as_mut().unwrap().eyedrop_armed = true;
+            return;
         }
         if g.ok.contains(x, y) {
             return self.picker_close(true);
@@ -447,13 +451,18 @@ impl App {
         }
     }
 
-    pub(crate) fn picker_up(&mut self) {
+    pub(crate) fn picker_up(&mut self, x: f32, y: f32) {
+        let mut armed = false;
         if let Some(p) = &mut self.picker {
             p.drag = None;
             p.moving = None;
+            armed = std::mem::take(&mut p.eyedrop_armed);
         }
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        if armed && self.picker_geo().is_some_and(|g| g.eyedrop.contains(x, y)) {
+            self.start_eyedrop();
         }
     }
 
@@ -626,7 +635,10 @@ impl App {
                 let (x, y) = self.picker_point_of(lp);
                 self.picker_move(x, y);
             }
-            WM_POINTERUP => self.picker_up(),
+            WM_POINTERUP => {
+                let (x, y) = self.picker_point_of(lp);
+                self.picker_up(x, y);
+            }
             WM_KEYDOWN => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 if !self.picker_key(wp.0 as u16, ctrl) {
@@ -678,15 +690,19 @@ impl App {
         let Some(mut d) = Drop::capture() else { return };
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
         let owner = self.picker.as_ref().unwrap().hwnd;
-        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, DROP_CLASS, w!("Best Start"), WS_POPUP, d.x, d.y, d.w, d.h, Some(owner), None, hinst, None) };
+        // Окно пипетки никогда не становится активным: фокус всё время остаётся у окна цвета,
+        // поэтому Windows не шлёт меню и настройкам «фокус ушёл», и закрываться им не с чего —
+        // ни от мыши, ни от пальца, ни от пера. Esc принимает окно цвета.
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, DROP_CLASS, w!("Best Start"), WS_POPUP, d.x, d.y, d.w, d.h, Some(owner), None, hinst, None) };
         let Ok(hwnd) = hwnd else { return d.close() };
         d.hwnd = hwnd;
+        // Окно на весь экран — Проводник не должен принять его за игру и прятать панель задач.
+        winutil::mark_non_rude(hwnd);
         self.picker.as_mut().unwrap().eyedrop = Some(d);
         unsafe {
             // Рисуется само, когда меню освободится (WM_PAINT приходит из очереди сообщений).
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        winutil::force_foreground(hwnd);
         self.render_picker();
     }
 
@@ -695,20 +711,14 @@ impl App {
         // первым, Windows (особенно после касания пальцем) отдаёт фокус чужому окну, и меню закрывается.
         self.focus_grace_until = winutil::now_ms() + 1500.0;
         let Some(p) = &mut self.picker else { return };
-        let hwnd = p.hwnd;
         let d = p.eyedrop.take();
         p.peek = None;
-        winutil::force_foreground(hwnd);
+        // Окно пипетки не было активным, поэтому его можно просто убрать: фокус и так у окна цвета.
         if let Some(d) = d {
             unsafe {
                 let _ = ShowWindow(d.hwnd, SW_HIDE);
             }
             d.close();
-        }
-        winutil::force_foreground(hwnd);
-        unsafe {
-            // Через 1,6 с — проверить ещё раз: если фокус всё же ушёл к другой программе, закрыться как обычно.
-            let _ = SetTimer(Some(self.hwnd), crate::app::TIMER_DEACT, 1600, None);
         }
         if let Some(c) = pick {
             let p = self.picker.as_mut().unwrap();
@@ -913,7 +923,9 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 
 pub extern "system" fn drop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        // Нажатие мышью, пером или пальцем не делает окно пипетки активным.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_POINTERACTIVATE => return LRESULT(PA_NOACTIVATE as isize),
         0x02CC => return LRESULT(0x0000_0001 | 0x0000_0008 | 0x0000_0010 | 0x0001_0000 | 0x0008_0000 | 0x0010_0000),
         WM_ERASEBKGND => return LRESULT(1),
         _ => {}

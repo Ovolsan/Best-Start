@@ -41,6 +41,14 @@ pub fn folders(config: &Path) -> Vec<PathBuf> {
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         v.push(exe_dir.join("StartButtons"));
     }
+    // Картинки установленного на этом компьютере Start11 (и Start10/Start8) — сразу в списке,
+    // без копирования: распространять их вместе с Best Start нельзя, это рисунки Stardock.
+    for root in ["ProgramFiles(x86)", "ProgramFiles", "ProgramData"] {
+        let Ok(base) = std::env::var(root) else { continue };
+        for app in ["Start11", "Start11 v2", "Start10", "Start8"] {
+            v.push(Path::new(&base).join("Stardock").join(app).join("StartButtons"));
+        }
+    }
     v
 }
 
