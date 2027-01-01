@@ -217,6 +217,15 @@ pub fn style_window(hwnd: HWND, border: [f32; 4], backdrop: Backdrop, round: boo
     set_accent(hwnd, backdrop);
 }
 
+/// Полностью прозрачное окно без рамки: видно только нарисованное в нём.
+pub fn style_clear(hwnd: HWND) {
+    style_window(hwnd, [0.0; 4], Backdrop::Tint(0), false);
+    let none: u32 = 0xFFFF_FFFE;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
+    }
+}
+
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("Best Start");
 

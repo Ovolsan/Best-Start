@@ -309,8 +309,14 @@ impl Target {
 
     /// Рисует кадр. `false` — цель потеряна (сменилась видеокарта и т. п.), её надо создать заново.
     pub fn draw(&self, gfx: &Gfx, f: impl FnOnce(&Painter)) -> bool {
+        self.draw_at(gfx, (0.0, 0.0), f)
+    }
+
+    /// То же, но начало координат — в точке `at`.
+    pub fn draw_at(&self, gfx: &Gfx, at: (f32, f32), f: impl FnOnce(&Painter)) -> bool {
         unsafe {
             self.rt.BeginDraw();
+            self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(at.0, at.1));
             self.rt.Clear(Some(&col([0.0; 4])));
             f(&Painter { t: self, gfx });
             match self.rt.EndDraw(None, None) {

@@ -657,13 +657,148 @@ pub fn sanitize(l: &mut Layout) {
         for it in &mut p.items {
             it.w = fix(it.w, 8.0, 4000.0, 80.0);
             it.h = fix(it.h, 8.0, 4000.0, 80.0);
-            it.x = fix(it.x, -4000.0, 4000.0, 0.0);
-            it.y = fix(it.y, -4000.0, 4000.0, 0.0);
+            // Прежние сборки могли увести ярлыки далеко за край: предел большой, чтобы ряды не слиплись.
+            it.x = fix(it.x, -1e6, 1e6, 0.0);
+            it.y = fix(it.y, -1e6, 1e6, 0.0);
             it.label_size = fix(it.label_size, 0.0, 200.0, 0.0);
             it.icon_scale = fix(it.icon_scale, 0.05, 5.0, 1.0);
             if let Kind::Apps { col_w, row_h, .. } = &mut it.kind {
                 *col_w = fix(*col_w, 60.0, 2000.0, 210.0);
                 *row_h = fix(*row_h, 16.0, 400.0, 34.0);
+            }
+        }
+    }
+    keep_inside(l);
+}
+
+/// Границы ярлыков страницы: слева, сверху, справа, снизу.
+fn bounds(items: &[Item]) -> Option<(f32, f32, f32, f32)> {
+    (!items.is_empty()).then(|| {
+        items.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, it| (b.0.min(it.x), b.1.min(it.y), b.2.max(it.x + it.w), b.3.max(it.y + it.h)))
+    })
+}
+
+/// Меньше этого меню не сделать: ярлыки самой большой страницы не поместятся.
+pub fn content_size(l: &Layout) -> (f32, f32) {
+    l.pages.iter().filter_map(|p| bounds(&p.items)).fold((0.0, 0.0), |(w, h), b| (w.max(b.2 - b.0), h.max(b.3 - b.1)))
+}
+
+/// Ни один ярлык не остаётся за краем меню: оттуда его не достать. Страница сдвигается целиком, ярлыки
+/// друг относительно друга стоят как стояли. Не хватает места — меню становится больше.
+pub fn keep_inside(l: &mut Layout) {
+    let (w, h) = content_size(l);
+    l.settings.width = l.settings.width.max((w - 0.01).ceil().min(4000.0));
+    l.settings.height = l.settings.height.max((h - 0.01).ceil().min(4000.0));
+    fit_pages(l);
+}
+
+/// Меню не больше `w`×`h` (экран): страницы сдвигаются внутрь, а которые не помещаются — уменьшаются целиком.
+pub fn fit_screen(l: &mut Layout, w: f32, h: f32) {
+    l.settings.width = l.settings.width.min(w);
+    l.settings.height = l.settings.height.min(h);
+    fit_pages(l);
+}
+
+fn fit_pages(l: &mut Layout) {
+    let (w, h) = (l.settings.width, l.settings.height);
+    // Сдвиг ровно на столько, на сколько страница вышла за край.
+    let shift = |lo: f32, hi: f32, size: f32| if lo < -0.01 { -lo } else if hi > size + 0.01 { (size - hi).max(-lo) } else { 0.0 };
+    for p in &mut l.pages {
+        let Some(b) = bounds(&p.items) else { continue };
+        let k = (w / (b.2 - b.0)).min(h / (b.3 - b.1)).min(1.0);
+        if k < 0.9999 {
+            for it in &mut p.items {
+                (it.x, it.y, it.w, it.h) = (b.0 + (it.x - b.0) * k, b.1 + (it.y - b.1) * k, it.w * k, it.h * k);
+            }
+        }
+        let (dx, dy) = (shift(b.0, b.0 + (b.2 - b.0) * k, w), shift(b.1, b.1 + (b.3 - b.1) * k, h));
+        if dx != 0.0 || dy != 0.0 {
+            for it in &mut p.items {
+                it.x += dx;
+                it.y += dy;
+            }
+        }
+    }
+}
+
+/// Левый верхний угол меню размером `size`. `mon` и `work` — экран и он же без панели задач: левая, верхняя,
+/// правая и нижняя стороны. `centered` — значки на панели задач по центру.
+pub fn corner(place: Place, mon: [f32; 4], work: [f32; 4], margin: f32, centered: bool, cursor: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    let ([left, top, right, bottom], (w, h)) = (work, size);
+    let (x, y) = match place {
+        Place::Center => ((left + right - w) / 2.0, (top + bottom - h) / 2.0),
+        Place::Cursor => (cursor.0 - w / 2.0, cursor.1 - h / 2.0),
+        // Панель слева, справа, снизу (или скрывается сама), сверху.
+        Place::Start if left > mon[0] => (left + margin, top + margin),
+        Place::Start if right < mon[2] => (right - w - margin, top + margin),
+        Place::Start => {
+            let x = if centered { (left + right - w) / 2.0 } else { left + margin };
+            (x, if bottom < mon[3] || work == mon { bottom - h - margin } else { top + margin })
+        }
+    };
+    (x.clamp(left, (right - w).max(left)), y.clamp(top, (bottom - h).max(top)))
+}
+
+/// Какую часть прироста размера забирает каждый край меню: левый, верхний, правый, нижний. 0 — край закреплён,
+/// 1 — двигается только он, 0,5 — меню растёт в обе стороны. `at` — как в `resize`.
+pub fn shares(size: (f32, f32), at: impl Fn(f32, f32) -> (f32, f32)) -> [f32; 4] {
+    let (a, b) = (at(size.0, size.1), at(size.0 - 1.0, size.1 - 1.0));
+    let half = |v: f32| ((v * 2.0).round() / 2.0).clamp(0.0, 1.0);
+    let (x, y) = (half(b.0 - a.0), half(b.1 - a.1));
+    [x, y, 1.0 - x, 1.0 - y]
+}
+
+/// Новый размер меню `want`, но не больше экрана `most` и не меньше ярлыков. Ярлыки остаются на тех же точках
+/// экрана: `at` говорит, где на экране окажется левый верхний угол меню такого размера, и ярлыки
+/// сдвигаются внутри меню ровно навстречу ему.
+pub fn resize(l: &mut Layout, want: (f32, f32), most: (f32, f32), at: impl Fn(f32, f32) -> (f32, f32)) {
+    let old = (l.settings.width, l.settings.height);
+    let b = l.pages.iter().filter_map(|p| bounds(&p.items)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+    let b = b.unwrap_or((f32::MAX, f32::MAX, f32::MIN, f32::MIN));
+    let (w, dx) = hold(want.0, 240.0, most.0, old.0, (b.0, b.2), |w| at(w, old.1).0);
+    let (h, dy) = hold(want.1, 200.0, most.1, old.1, (b.1, b.3), |h| at(old.0, h).1);
+    (l.settings.width, l.settings.height) = (w, h);
+    for it in l.pages.iter_mut().flat_map(|p| p.items.iter_mut()) {
+        it.x += dx;
+        it.y += dy;
+    }
+    fit_pages(l);
+}
+
+/// То же по одной оси: размер и сдвиг ярлыков. `used` — место от первого ярлыка до последнего.
+fn hold(want: f32, least: f32, most: f32, old: f32, used: (f32, f32), at: impl Fn(f32) -> f32) -> (f32, f32) {
+    if want == old {
+        return (old, 0.0);
+    }
+    let from = at(old);
+    let mut size = want.max(least).round().min(most.min(3000.0));
+    // Край дошёл до ярлыка — дальше не сжимается. Меню по центру растёт в обе стороны, поэтому не за один раз.
+    for _ in 0..64 {
+        let o = at(size);
+        let hidden = (o - from - used.0).max(0.0) + (from + used.1 - o - size).max(0.0);
+        if hidden < 0.01 || size >= most {
+            break;
+        }
+        size = (size + hidden.ceil()).min(most);
+    }
+    (size, ((from - at(size)) * 2.0).round() / 2.0)
+}
+
+/// Размер меню и места ярлыков — без остального.
+#[derive(Clone, PartialEq)]
+pub struct Geometry(f32, f32, Vec<Vec<(f32, f32, f32, f32)>>);
+
+impl Geometry {
+    pub fn of(l: &Layout) -> Self {
+        Geometry(l.settings.width, l.settings.height, l.pages.iter().map(|p| p.items.iter().map(|i| (i.x, i.y, i.w, i.h)).collect()).collect())
+    }
+
+    /// Вернуть размер и места. Страницы и ярлыки должны быть те же.
+    pub fn apply(&self, l: &mut Layout) {
+        (l.settings.width, l.settings.height) = (self.0, self.1);
+        for (p, g) in l.pages.iter_mut().zip(&self.2) {
+            for (it, g) in p.items.iter_mut().zip(g) {
+                (it.x, it.y, it.w, it.h) = *g;
             }
         }
     }
@@ -806,6 +941,129 @@ mod tests {
         // Старый файл раскладки целиком — это «всё».
         let old = parse_backup(&toml::to_string_pretty(&l).unwrap()).unwrap();
         assert!(old.settings.is_some());
+    }
+
+    fn two_icons(w: f32, h: f32, y: f32) -> Layout {
+        let mut l = Layout::default();
+        (l.settings.width, l.settings.height) = (w, h);
+        l.pages.truncate(1);
+        l.pages[0].items = vec![Item::new(Kind::Text, 0.0, y, 80.0, 80.0), Item::new(Kind::Text, 480.0, y + 292.0, 80.0, 80.0)];
+        l
+    }
+
+    fn inside(l: &Layout) -> bool {
+        l.pages.iter().flat_map(|p| &p.items).all(|i| i.x >= -0.01 && i.y >= -0.01 && i.x + i.w <= l.settings.width + 0.01 && i.y + i.h <= l.settings.height + 0.01)
+    }
+
+    #[test]
+    fn icons_stay_on_screen_when_menu_is_resized() {
+        const SCREEN: (f32, f32) = (1920.0, 1047.0);
+        // Где стоит меню: прижато к началу, по центру, прижато к концу, вокруг указателя у края экрана.
+        let places: [(&str, fn(f32, f32) -> f32); 4] = [
+            ("начало", |_, _| 0.0),
+            ("центр", |size, room| (room - size) / 2.0),
+            ("конец", |size, room| room - size),
+            ("указатель", |size, room| (300.0 - size / 2.0).clamp(0.0, room - size)),
+        ];
+        for (name, place) in places {
+            let at = |w: f32, h: f32| (place(w, SCREEN.0), place(h, SCREEN.1));
+            let mut l = two_icons(600.0, 500.0, 60.0);
+            let spot = |l: &Layout| {
+                let o = at(l.settings.width, l.settings.height);
+                l.pages[0].items.iter().map(|i| (o.0 + i.x, o.1 + i.y)).collect::<Vec<_>>()
+            };
+            let was = spot(&l);
+            // Больше экрана, меньше ярлыков, туда и обратно, по много раз подряд.
+            for want in [(3000.0, 3000.0), (700.0, 600.0), (0.0, 0.0), (601.0, 433.0), (5000.0, 200.0), (240.0, 5000.0), (604.0, 504.0)] {
+                for _ in 0..50 {
+                    resize(&mut l, want, SCREEN, at);
+                    assert!(inside(&l), "{name}, до {want:?}");
+                    assert!(l.settings.width <= SCREEN.0 && l.settings.height <= SCREEN.1);
+                    for (a, b) in spot(&l).iter().zip(&was) {
+                        assert!((a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6, "{name}, до {want:?}: {a:?} вместо {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edges_at_taskbar_are_fixed() {
+        const MON: [f32; 4] = [0.0, 0.0, 1920.0, 1080.0];
+        let bars = [
+            ("снизу", [0.0, 0.0, 1920.0, 1047.0]),
+            ("сверху", [0.0, 33.0, 1920.0, 1080.0]),
+            ("слева", [60.0, 0.0, 1920.0, 1080.0]),
+            ("справа", [0.0, 0.0, 1860.0, 1080.0]),
+        ];
+        let free = |place, mon: [f32; 4], work, margin, centered, cursor, size| shares(size, |w, h| corner(place, mon, work, margin, centered, cursor, (w, h)));
+        for margin in [0.0, 12.0] {
+            for (name, work) in bars {
+                for centered in [false, true] {
+                    // Левый, верхний, правый, нижний.
+                    let want = match (name, centered) {
+                        ("снизу", false) => [0.0, 1.0, 1.0, 0.0],
+                        ("снизу", true) => [0.5, 1.0, 0.5, 0.0],
+                        ("сверху", false) => [0.0, 0.0, 1.0, 1.0],
+                        ("сверху", true) => [0.5, 0.0, 0.5, 1.0],
+                        ("слева", _) => [0.0, 0.0, 1.0, 1.0],
+                        _ => [1.0, 0.0, 0.0, 1.0],
+                    };
+                    // Обычное меню и меню во весь экран.
+                    let most = (work[2] - work[0] - 2.0 * margin, work[3] - work[1] - 2.0 * margin);
+                    for size in [(720.0, 624.0), most] {
+                        assert_eq!(free(Place::Start, MON, work, margin, centered, (0.0, 0.0), size), want, "{name}, по центру: {centered}, {size:?}");
+                        assert_eq!(free(Place::Center, MON, work, margin, centered, (0.0, 0.0), size), [0.5; 4], "{name}, {size:?}");
+                    }
+                }
+            }
+        }
+        // У указателя: посреди экрана тянутся все края, у границы экрана прижатый закреплён.
+        assert_eq!(free(Place::Cursor, MON, MON, 0.0, true, (960.0, 540.0), (720.0, 624.0)), [0.5; 4]);
+        assert_eq!(free(Place::Cursor, MON, MON, 0.0, true, (5.0, 1075.0), (720.0, 624.0)), [0.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn menu_shrinks_down_to_icons() {
+        let mut l = two_icons(560.0, 378.0, 6.0);
+        let at = |_: f32, h: f32| (0.0, 1047.0 - h);
+        resize(&mut l, (560.0, 9000.0), (1920.0, 1047.0), at);
+        assert_eq!((l.settings.height, l.pages[0].items[1].y + 80.0), (1047.0, 1047.0));
+        resize(&mut l, (560.0, 0.0), (1920.0, 1047.0), at);
+        assert_eq!((l.settings.height, l.pages[0].items[0].y), (372.0, 0.0));
+    }
+
+    #[test]
+    fn lost_icons_come_back() {
+        // Раскладка, испорченная прежней сборкой: меню 1047, нижний ряд на 1203–1283.
+        for y in [911.0, 9000.0, -700.0] {
+            let mut l = two_icons(563.0, 1047.0, y);
+            sanitize(&mut l);
+            assert!(inside(&l));
+            let i = &l.pages[0].items;
+            assert_eq!((i[1].y - i[0].y, i[1].x - i[0].x, i[0].w), (292.0, 480.0, 80.0));
+        }
+        let mut l = two_icons(563.0, 1047.0, 911.0);
+        sanitize(&mut l);
+        assert_eq!(l.pages[0].items[0].y, 675.0);
+        // Меню меньше ярлыков — становится больше, ярлыки те же.
+        let mut l = two_icons(300.0, 250.0, 0.0);
+        sanitize(&mut l);
+        assert_eq!((l.settings.width, l.settings.height, l.pages[0].items[1].w), (560.0, 372.0, 80.0));
+    }
+
+    #[test]
+    fn small_screen_is_temporary() {
+        let mut l = two_icons(560.0, 1000.0, 600.0);
+        let full = Geometry::of(&l);
+        fit_screen(&mut l, 1280.0, 687.0);
+        assert!(inside(&l));
+        assert_eq!(l.pages[0].items[0].w, 80.0);
+        fit_screen(&mut l, 400.0, 300.0);
+        assert!(inside(&l));
+        assert!(Geometry::of(&l) != full);
+        full.apply(&mut l);
+        assert!(Geometry::of(&l) == full);
     }
 
     #[test]

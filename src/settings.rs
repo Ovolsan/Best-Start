@@ -1053,8 +1053,8 @@ impl App {
                 self.change(|a| a.layout.settings.font = name);
             }
             Id::LabelSize(d) => self.change(|a| a.layout.settings.label_size = step(a.layout.settings.label_size, d, 1.0, 6.0, 72.0)),
-            Id::Width(d) => self.change(|a| a.layout.settings.width = step(a.layout.settings.width, d, 20.0, 240.0, 4000.0)),
-            Id::Height(d) => self.change(|a| a.layout.settings.height = step(a.layout.settings.height, d, 20.0, 200.0, 4000.0)),
+            Id::Width(d) => self.change(|a| a.resize_menu(step(a.layout.settings.width, d, 20.0, 240.0, 4000.0), a.layout.settings.height)),
+            Id::Height(d) => self.change(|a| a.resize_menu(a.layout.settings.width, step(a.layout.settings.height, d, 20.0, 200.0, 4000.0))),
             Id::Grid(k) => self.change(|a| a.layout.settings.grid = GRIDS[k]),
             Id::Place(k) => self.change(|a| a.layout.settings.place = [Place::Start, Place::Center, Place::Cursor][k]),
             Id::Margin(d) => self.change(|a| a.layout.settings.margin = step(a.layout.settings.margin, d, 4.0, 0.0, 200.0)),

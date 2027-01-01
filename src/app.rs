@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Input::Pointer::{EnableMouseInPointer, GetPointerType};
+use windows::Win32::UI::Input::Pointer::{EnableMouseInPointer, GetPointerInfo, GetPointerType, POINTER_INFO};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -46,6 +46,8 @@ const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
 const TIMER_FLING: usize = 7;
 const TIMER_RAISE: usize = 9;
+/// Пока меню рисуется в неподвижном окне: не прервалось ли нажатие.
+pub(crate) const TIMER_STAGE: usize = 10;
 const WM_APP_CARET: u32 = WM_APP + 21;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
@@ -213,6 +215,10 @@ pub struct App {
     _allow_event: Option<HANDLE>,
     /// Последняя точка указателя на экране (у пера и пальца системный курсор может отставать).
     ptr_screen: POINT,
+    /// Где был указатель, когда меню открыли: от этого зависят монитор и место меню.
+    pub(crate) opened_at: POINT,
+    /// Неподвижное окно, в котором меню рисуется, пока его растягивают.
+    pub(crate) stage: Option<crate::stage::Stage>,
     /// «Не закрывать после запуска»: до этого времени меню возвращает себе фокус у только что запущенной программы.
     keep_until: Option<Instant>,
     /// Закрыть ли меню после этого запуска: правило ярлыка, группы или списка, с которого запускают.
@@ -233,6 +239,8 @@ pub struct App {
     pub(crate) focus_grace_until: f64,
     /// Окна на весь экран (игра и оверлеи над ней), которые на время меню пометили для Проводника «не на весь экран».
     rude: Vec<isize>,
+    /// Раскладка не поместилась на экран: какой её показали и какая она на самом деле.
+    fitted: Option<(config::Geometry, config::Geometry)>,
     /// Окно, над которым подняты панели задач.
     raised_over: isize,
     /// Меню закрылось от щелчка мимо: панели задач пока остаются над игрой (с какого времени).
@@ -256,6 +264,17 @@ unsafe fn already_running(edit: bool) -> windows::core::Result<Option<HANDLE>> {
             return Ok(None);
         }
         Ok(Some(instance))
+    }
+}
+
+/// Указатель над краем меню (см. `App::edge_at`).
+fn edge_cursor(e: u8) -> PCWSTR {
+    match e {
+        1 | 4 => IDC_SIZEWE,
+        2 | 8 => IDC_SIZENS,
+        3 | 12 => IDC_SIZENWSE,
+        6 | 9 => IDC_SIZENESW,
+        _ => IDC_ARROW,
     }
 }
 
@@ -317,6 +336,8 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         if RegisterClassExW(&wc4) == 0 || RegisterClassExW(&wc5) == 0 || RegisterClassExW(&wc6) == 0 || RegisterClassExW(&wc7) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        let wc8 = WNDCLASSEXW { lpfnWndProc: Some(crate::stage::wnd_proc), lpszClassName: crate::stage::CLASS, ..wc };
+        RegisterClassExW(&wc8);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Best Start"), WS_POPUP, 0, 0, 720, 640, None, None, Some(hinst), None)?;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
@@ -403,6 +424,8 @@ impl App {
             tray_icon,
             _allow_event: allow,
             ptr_screen: POINT::default(),
+            opened_at: winutil::cursor(),
+            stage: None,
             keep_until: None,
             close_hint: None,
             raised_bars: Vec::new(),
@@ -414,6 +437,7 @@ impl App {
             start_img: None,
             focus_grace_until: 0.0,
             rude: Vec::new(),
+            fitted: None,
             raised_over: 0,
             linger: None,
             focus_wait: 0,
@@ -572,9 +596,26 @@ impl App {
 
     // --- Показ и размещение ----------------------------------------------------------------
 
-    fn place(&mut self) -> (i32, i32, i32, i32) {
+    /// Раскладка — снова полного размера, если под прошлый экран её пришлось уменьшить.
+    fn unfit(&mut self) {
+        if let Some((fit, full)) = self.fitted.take() {
+            if config::Geometry::of(&self.layout) == fit {
+                full.apply(&mut self.layout);
+            }
+        }
+    }
+
+    /// Самое большое меню на экране с рабочей областью `work`, в точках раскладки.
+    fn screen_limit(&self, work: &RECT) -> (f32, f32) {
+        let margin = (self.layout.settings.margin * self.scale).round() as i32;
+        let fit = |px: i32, least: f32| ((px - 2 * margin) as f32 / self.scale).floor().max(least);
+        (fit(work.right - work.left, 240.0), fit(work.bottom - work.top, 200.0))
+    }
+
+    pub(crate) fn place(&mut self) -> (i32, i32, i32, i32) {
         let s = &self.layout.settings;
-        let pt = winutil::cursor();
+        // Открытое меню остаётся там, где его открыли, куда бы ни ушёл указатель, пока меняют размер.
+        let pt = self.opened_at;
         let (mon, work) = winutil::monitor_at(pt);
         let dpi = unsafe {
             let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -586,44 +627,65 @@ impl App {
         let k = self.scale;
         let margin = (s.margin * k).round() as i32;
         let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-        // Меню не больше экрана: иначе «Готово», края и точки страниц окажутся за его пределами.
-        let (max_w, max_h) = (((ww - 2 * margin) as f32 / k).floor().max(240.0), ((wh - 2 * margin) as f32 / k).floor().max(200.0));
-        let s = {
-            let st = &mut self.layout.settings;
-            st.width = st.width.min(max_w);
-            st.height = st.height.min(max_h);
-            &self.layout.settings
-        };
+        // Меню не больше экрана: иначе «Готово», края и точки страниц окажутся за его пределами. Ярлыки — тоже
+        // на экране. Прежние места помним: на большом экране всё вернётся.
+        let (max_w, max_h) = self.screen_limit(&work);
+        let full = config::Geometry::of(&self.layout);
+        config::fit_screen(&mut self.layout, max_w, max_h);
+        let fit = config::Geometry::of(&self.layout);
+        if fit != full {
+            self.fitted = Some((fit, full));
+        }
+        let s = &self.layout.settings;
         let w = ((s.width * k).round() as i32).clamp(200, (ww - 2 * margin).max(200));
         let h = ((s.height * k).round() as i32).clamp(160, (wh - 2 * margin).max(160));
-        let (mut x, mut y) = match s.place {
-            Place::Center => (work.left + (ww - w) / 2, work.top + (wh - h) / 2),
-            Place::Cursor => (pt.x - w / 2, pt.y - h / 2),
-            Place::Start => {
-                let bottom = work.bottom < mon.bottom || (work.top == mon.top && work.left == mon.left && work.right == mon.right);
-                let left_edge = work.left > mon.left;
-                let right_edge = work.right < mon.right;
-                if left_edge {
-                    (work.left + margin, work.top + margin)
-                } else if right_edge {
-                    (work.right - w - margin, work.top + margin)
-                } else {
-                    let x = if winutil::taskbar_centered() {
-                        work.left + (ww - w) / 2
-                    } else {
-                        work.left + margin
-                    };
-                    let y = if bottom { work.bottom - h - margin } else { work.top + margin };
-                    (x, y)
-                }
-            }
-        };
-        x = x.clamp(work.left, (work.right - w).max(work.left));
-        y = y.clamp(work.top, (work.bottom - h).max(work.top));
-        (x, y, w, h)
+        let (x, y) = self.corner(&mon, &work, w as f32, h as f32);
+        (x.floor() as i32, y.floor() as i32, w, h)
+    }
+
+    /// Левый верхний угол меню размером `w`×`h` на экране (всё в точках экрана).
+    fn corner(&self, mon: &RECT, work: &RECT, w: f32, h: f32) -> (f32, f32) {
+        let s = &self.layout.settings;
+        let sides = |r: &RECT| [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+        let cursor = (self.opened_at.x as f32, self.opened_at.y as f32);
+        config::corner(s.place, sides(mon), sides(work), (s.margin * self.scale).round(), winutil::taskbar_centered(), cursor, (w, h))
+    }
+
+    /// Насколько сдвинется каждый край меню размером `w`×`h`, если оно вырастет на точку (см. `config::shares`).
+    fn edge_shares(&self, w: f32, h: f32) -> [f32; 4] {
+        let (mon, work) = winutil::monitor_at(self.opened_at);
+        let k = self.scale;
+        config::shares((w, h), |w, h| {
+            let (x, y) = self.corner(&mon, &work, w * k, h * k);
+            (x / k, y / k)
+        })
+    }
+
+    /// Края, за которые можно тянуть. Край у панели задач или у границы экрана закреплён: вместо него
+    /// двигался бы противоположный.
+    pub(crate) fn free_edges(&self) -> u8 {
+        let s = &self.layout.settings;
+        self.edge_shares(s.width, s.height).iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(i, _)| 1 << i).sum()
+    }
+
+    /// Меняет размер меню, не двигая ярлыки на экране.
+    pub(crate) fn resize_menu(&mut self, w: f32, h: f32) {
+        let (mon, work) = winutil::monitor_at(self.opened_at);
+        let (k, most) = (self.scale, self.screen_limit(&work));
+        let mut l = std::mem::take(&mut self.layout);
+        // Место меню зависит от настроек, а не от ярлыков.
+        self.layout.settings = l.settings.clone();
+        config::resize(&mut l, (w, h), most, |w, h| {
+            let (x, y) = self.corner(&mon, &work, w * k, h * k);
+            (x / k, y / k)
+        });
+        self.layout = l;
     }
 
     fn show(&mut self) {
+        self.press = None;
+        self.unfit();
+        self.opened_at = winutil::cursor();
         let (x, y, w, h) = self.place();
         self.size_px = (w, h);
         self.search.clear();
@@ -632,7 +694,6 @@ impl App {
         self.kb = 0;
         self.hover = None;
         self.hover_list = None;
-        self.press = None;
         if let Some(t) = &self.target {
             t.resize(w as u32, h as u32, 96.0 * self.scale);
         }
@@ -798,8 +859,10 @@ impl App {
             // Наложенные ярлыки не сохраняются: раскладка — как была до правки (последняя сохранённая).
             let (l, _) = config::load(&self.dir);
             self.layout = l;
+            self.fitted = None;
             self.page = self.page.min(self.layout.pages.len().saturating_sub(1));
             self.apply_settings();
+            self.apply_size();
         }
         self.edit = on;
         self.sel = None;
@@ -810,6 +873,11 @@ impl App {
             self.save();
         }
         self.render();
+        if on {
+            self.stage_prepare();
+        } else {
+            self.stage = None;
+        }
     }
 
     /// Рисует кадр. `false` — цель рисования пришлось пересоздать, кадра нет.
@@ -817,6 +885,19 @@ impl App {
         if !self.visible {
             return true;
         }
+        if self.staged() {
+            if matches!(self.press, Some(Press { drag: Drag::Edge(..), .. })) && self.stage_draw() {
+                return true;
+            }
+            // Край отпустили (или нажатие прервалось) — дальше снова само меню.
+            self.stage_end();
+            return true;
+        }
+        self.draw_main()
+    }
+
+    /// Кадр в окне самого меню.
+    pub(crate) fn draw_main(&mut self) -> bool {
         if self.target.is_none() {
             let (w, h) = self.size_px;
             self.target = Target::new(&self.gfx, self.hwnd, w as u32, h as u32, 96.0 * self.scale).ok();
@@ -844,6 +925,8 @@ impl App {
         if self.visible {
             return;
         }
+        self.unfit();
+        self.opened_at = winutil::cursor();
         let (x, y, w, h) = self.place();
         self.size_px = (w, h);
         if let Some(t) = &self.target {
@@ -871,7 +954,20 @@ impl App {
         if self.edit && self.has_overlaps() {
             return;
         }
-        if let Err(e) = config::save(&self.dir, &self.layout) {
+        // Раскладку, уменьшенную под маленький экран, пишем в полном размере, пока на нём ничего не подвинули.
+        let now = config::Geometry::of(&self.layout);
+        let full = match &self.fitted {
+            Some((fit, full)) if *fit == now => {
+                let mut l = self.layout.clone();
+                full.apply(&mut l);
+                Some(l)
+            }
+            _ => None,
+        };
+        if full.is_none() {
+            self.fitted = None;
+        }
+        if let Err(e) = config::save(&self.dir, full.as_ref().unwrap_or(&self.layout)) {
             self.notify(&crate::lang::trf("Не удалось сохранить раскладку: {}", &[&e]));
         }
     }
@@ -894,22 +990,33 @@ impl App {
     }
 
     pub(crate) fn after_layout_change(&mut self) {
+        config::keep_inside(&mut self.layout);
         self.save();
         self.apply_settings();
         if let Some(t) = &self.target {
             t.forget("img:");
         }
+        self.apply_size();
+        self.render();
+    }
+
+    /// Картинка меню — размером `w`×`h` точек экрана.
+    pub(crate) fn resize_main(&mut self, w: i32, h: i32) {
+        self.size_px = (w, h);
+        if let Some(t) = &self.target {
+            t.resize(w as u32, h as u32, 96.0 * self.scale);
+        }
+    }
+
+    /// Открытое меню — по размеру раскладки.
+    pub(crate) fn apply_size(&mut self) {
         if self.visible {
             let (x, y, w, h) = self.place();
-            self.size_px = (w, h);
-            if let Some(t) = &self.target {
-                t.resize(w as u32, h as u32, 96.0 * self.scale);
-            }
+            self.resize_main(w, h);
             unsafe {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE);
             }
         }
-        self.render();
     }
 
     fn snap(&self, v: f32) -> f32 {
@@ -964,7 +1071,7 @@ impl App {
         if y > s.height - d {
             e |= 8;
         }
-        e
+        e & self.free_edges()
     }
 
     fn to_dip(&self, sx: i32, sy: i32) -> (f32, f32) {
@@ -1160,14 +1267,7 @@ impl App {
                 }
             }
             if self.edit {
-                let e = self.edge_at(x, y);
-                let cur = match e {
-                    1 | 4 => IDC_SIZEWE,
-                    2 | 8 => IDC_SIZENS,
-                    3 | 12 => IDC_SIZENWSE,
-                    6 | 9 => IDC_SIZENESW,
-                    _ => IDC_ARROW,
-                };
+                let cur = edge_cursor(self.edge_at(x, y));
                 unsafe {
                     if let Ok(c) = LoadCursorW(None, cur) {
                         SetCursor(Some(c));
@@ -1258,48 +1358,29 @@ impl App {
             }
             Drag::Edge(e, w0, h0) => {
                 let (e, w0, h0) = (*e, *w0, *h0);
+                // Картинка та же, что была: подмена не видна. Размер меняется уже в неподвижном окне.
+                self.stage_begin();
                 let (scr, cur, k) = (self.press.as_ref().unwrap().screen, self.ptr_screen, self.scale);
                 let (dx, dy) = ((cur.x - scr.x) as f32 / k, (cur.y - scr.y) as f32 / k);
-                // Меню у панели задач растёт вверх, по центру — в обе стороны: край идёт за указателем.
-                let centered = self.layout.settings.place != Place::Cursor && winutil::taskbar_centered();
-                let (dx, dy) = (if centered { dx * 2.0 } else { dx }, dy);
+                // Меню по центру растёт в обе стороны: чтобы край шёл за указателем, размер меняется вдвое.
+                let shares = self.edge_shares(w0, h0);
+                let speed = |before: u8, after: usize| 1.0 / shares[if e & before != 0 { after - 2 } else { after }].max(0.5);
+                let (kx, ky) = (speed(1, 2), speed(2, 3));
                 let grid = self.layout.settings.grid;
                 let snap = |v: f32| if grid > 0.0 { (v / grid).round() * grid } else { v.round() };
-                let (old_w, old_h) = (self.layout.settings.width, self.layout.settings.height);
-                // Верхний и левый края сдвигают содержимое вместе с собой: убирается пустое место с той стороны,
-                // за которую тянут, а ярлыки не уезжают за противоположный край. Дальше крайнего ярлыка не сжимается.
-                let (min_x, min_y) = self.layout.pages.iter().flat_map(|p| p.items.iter()).fold((f32::MAX, f32::MAX), |(a, b), it| (a.min(it.x), b.min(it.y)));
-                let s = &mut self.layout.settings;
-                if e & 4 != 0 {
-                    s.width = (w0 + dx).round().clamp(240.0, 3000.0);
-                }
-                if e & 1 != 0 {
-                    let want = (w0 - snap(dx)).clamp(240.0, 3000.0);
-                    s.width = want.max(old_w - min_x.max(0.0)).round();
-                }
-                if e & 8 != 0 {
-                    s.height = (h0 + dy).round().clamp(200.0, 3000.0);
-                }
-                if e & 2 != 0 {
-                    let want = (h0 - snap(dy)).clamp(200.0, 3000.0);
-                    s.height = want.max(old_h - min_y.max(0.0)).round();
-                }
-                let (sx, sy) = (if e & 1 != 0 { s.width - old_w } else { 0.0 }, if e & 2 != 0 { s.height - old_h } else { 0.0 });
-                let sx = if centered { sx / 2.0 } else { sx };
-                if sx != 0.0 || sy != 0.0 {
-                    for it in self.layout.pages.iter_mut().flat_map(|p| p.items.iter_mut()) {
-                        it.x += sx;
-                        it.y += sy;
+                let (dx, dy) = (snap(dx) * kx, snap(dy) * ky);
+                let (now_w, now_h) = (self.layout.settings.width, self.layout.settings.height);
+                let want_w = if e & 1 != 0 { w0 - dx } else if e & 4 != 0 { w0 + dx } else { now_w };
+                let want_h = if e & 2 != 0 { h0 - dy } else if e & 8 != 0 { h0 + dy } else { now_h };
+                self.resize_menu(want_w, want_h);
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, edge_cursor(e)) {
+                        SetCursor(Some(c));
                     }
                 }
-                // Окно двигается вместе с краем, поэтому сдвиг считаем по экрану, а не по окну.
-                let (x, y, w, h) = self.place();
-                self.size_px = (w, h);
-                if let Some(t) = &self.target {
-                    t.resize(w as u32, h as u32, 96.0 * self.scale);
-                }
-                unsafe {
-                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE);
+                // Неподвижное окно не создалось — двигаем само меню.
+                if !self.staged() {
+                    self.apply_size();
                 }
             }
             Drag::Scroll(src, s0) => {
@@ -1382,6 +1463,32 @@ impl App {
             _ => {}
         }
         self.render();
+    }
+
+    /// Нажатие могло прерваться без сообщения: другое окно перехватило мышь (Alt+Tab, запрос прав), и кнопку
+    /// отпустили уже там. Тогда край считается отпущенным, иначе меню осталось бы за экраном.
+    fn stage_tick(&mut self) {
+        let lost = match &self.press {
+            Some(p) if p.mouse => !winutil::mouse_pressed(),
+            Some(p) => {
+                let mut info = POINTER_INFO::default();
+                unsafe { GetPointerInfo(p.id, &mut info) }.is_err() || info.pointerFlags.0 & PF_INCONTACT == 0
+            }
+            None => true,
+        };
+        if !self.staged() || lost {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_STAGE);
+            }
+        }
+        if self.staged() && lost {
+            match self.press.as_ref().map(|p| p.id) {
+                Some(id) => self.up(id, 0, 0.0, 0.0),
+                None => {
+                    self.render();
+                }
+            }
+        }
     }
 
     /// Долгое касание: меню откроется, когда палец или перо поднимут (как в Windows).
@@ -1840,8 +1947,7 @@ impl App {
             InputFor::MenuSize => {
                 let nums: Vec<f32> = text.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|s| s.parse().ok()).collect();
                 if let [w, h] = nums[..] {
-                    self.layout.settings.width = w.clamp(240.0, 3000.0);
-                    self.layout.settings.height = h.clamp(200.0, 3000.0);
+                    self.resize_menu(w, h);
                 } else {
                     self.undo.pop();
                     return self.toast(crate::lang::tr("Размер пишется так: 720×640"));
@@ -2901,6 +3007,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                             let _ = KillTimer(Some(hwnd), TIMER_RAISE);
                         }
                     }
+                }
+                TIMER_STAGE => {
+                    with_app(|a| a.stage_tick());
                 }
                 TIMER_WARM => {
                     unsafe {

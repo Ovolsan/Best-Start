@@ -239,6 +239,9 @@ impl App {
         // здесь фон — только у непрозрачного меню.
         if self.opaque_bg() {
             p.fill(full, th.bg);
+        } else if self.staged() {
+            // Меню растягивают: под прозрачным окном Windows фона не рисует.
+            p.fill(full, [th.bg[0], th.bg[1], th.bg[2], s.opacity as f32 / 255.0]);
         }
         // Своя картинка на фоне поля — над цветом фона, под ярлыками.
         if !s.bg_image.is_empty() {
@@ -375,12 +378,13 @@ impl App {
         }
     }
 
-    /// Ручки, за которые тянут край меню: посередине каждой стороны и в углах.
+    /// Ручки, за которые тянут край меню: посередине сторон и в углах. На закреплённых краях их нет.
     pub(crate) fn grips(&self) -> Vec<(u8, Rect)> {
         let s = &self.layout.settings;
         let (w, h) = (s.width, s.height);
         let (len, t) = (56.0, 8.0);
-        vec![
+        let free = self.free_edges();
+        let all = [
             (1, Rect::xywh(0.0, (h - len) / 2.0, t, len)),
             (4, Rect::xywh(w - t, (h - len) / 2.0, t, len)),
             (2, Rect::xywh((w - len) / 2.0, 0.0, len, t)),
@@ -389,7 +393,8 @@ impl App {
             (6, Rect::xywh(w - 16.0, 0.0, 16.0, 16.0)),
             (9, Rect::xywh(0.0, h - 16.0, 16.0, 16.0)),
             (12, Rect::xywh(w - 16.0, h - 16.0, 16.0, 16.0)),
-        ]
+        ];
+        all.into_iter().filter(|(e, _)| e & !free == 0).collect()
     }
 
     fn paint_edit(&self, p: &Painter, th: &Theme) {
