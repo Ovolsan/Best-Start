@@ -46,7 +46,6 @@ const TIMER_KEEP: usize = 5;
 const TIMER_WARM: usize = 6;
 const TIMER_FLING: usize = 7;
 const TIMER_RAISE: usize = 9;
-const TIMER_SUPPORT: usize = 10;
 const WM_APP_CARET: u32 = WM_APP + 21;
 /// WM_ACTIVATE пришёл, когда состояние было занято: проверить фокус ещё раз.
 const WM_APP_DEACTIVATE: u32 = WM_APP + 6;
@@ -212,7 +211,6 @@ pub struct App {
     tray: Option<Tray>,
     tray_icon: HICON,
     _allow_event: Option<HANDLE>,
-    rects_at: Option<Instant>,
     /// Последняя точка указателя на экране (у пера и пальца системный курсор может отставать).
     ptr_screen: POINT,
     /// «Не закрывать после запуска»: до этого времени меню возвращает себе фокус у только что запущенной программы.
@@ -220,7 +218,7 @@ pub struct App {
     /// Закрыть ли меню после этого запуска: правило ярлыка, группы или списка, с которого запускают.
     pub(crate) close_hint: Option<bool>,
     /// Панели задач, поднятые над игрой на весь экран, пока открыто меню.
-    raised_bars: Vec<isize>,
+    pub(crate) raised_bars: Vec<isize>,
     /// Окна, у которых фокус уже забирали (по одному разу на окно).
     reclaimed: Vec<isize>,
     /// После замены открывшегося обычного «Пуска» наш же Esc не должен закрыть меню.
@@ -231,11 +229,16 @@ pub struct App {
     /// Своя кнопка «Пуск» на каждой панели задач.
     pub(crate) start_btns: Vec<crate::startbtn::Btn>,
     pub(crate) start_img: Option<(String, crate::gfx::Bgra)>,
-    pub(crate) start_poller: bool,
     /// До этого времени (мс, winutil::now_ms) уход фокуса не закрывает меню.
     pub(crate) focus_grace_until: f64,
-    /// Игра на весь экран, которую на время меню пометили для Проводника «не на весь экран».
-    rude: Option<isize>,
+    /// Окна на весь экран (игра и оверлеи над ней), которые на время меню пометили для Проводника «не на весь экран».
+    rude: Vec<isize>,
+    /// Окно, над которым подняты панели задач.
+    raised_over: isize,
+    /// Меню закрылось от щелчка мимо: панели задач пока остаются над игрой (с какого времени).
+    linger: Option<Instant>,
+    /// Сколько раз подождали, пока Windows решит, кому отдать фокус.
+    focus_wait: u32,
     /// Плашка «Поддержать автора».
     pub(crate) support: Option<crate::support::Banner>,
 }
@@ -332,9 +335,7 @@ pub fn run(dir: PathBuf, edit: bool, from_task: bool) -> windows::core::Result<(
         crate::view::caret_thread(hwnd, WM_APP_CARET);
         // Автозапуск через раздел Run (так ставит установщик) — в задачу при входе: запуск сразу при входе.
         std::thread::spawn(winutil::migrate_autostart);
-        // Просьба о поддержке: проверка через минуту после запуска и дальше раз в 10 минут.
-        let _ = SetTimer(Some(hwnd), TIMER_SUPPORT, 60_000, None);
-        hooks::refresh_start_rects();
+        hooks::start_button_poller(hwnd, crate::startbtn::WM_APP_BARS);
         with_app(|a| {
             a.apply_settings();
             a.load_apps();
@@ -401,7 +402,6 @@ impl App {
             tray: None,
             tray_icon,
             _allow_event: allow,
-            rects_at: Some(Instant::now()),
             ptr_screen: POINT::default(),
             keep_until: None,
             close_hint: None,
@@ -412,9 +412,11 @@ impl App {
             fling_track: Default::default(),
             start_btns: Vec::new(),
             start_img: None,
-            start_poller: false,
             focus_grace_until: 0.0,
-            rude: None,
+            rude: Vec::new(),
+            raised_over: 0,
+            linger: None,
+            focus_wait: 0,
             support: None,
         };
         if !config::layout_path(&app.dir).exists() {
@@ -639,9 +641,12 @@ impl App {
         self.visible = true;
         // Поверх игры на весь экран — показываем и панель задач, как обычный «Пуск». Окно, которое было
         // впереди до меню, запоминаем сейчас: потом впереди будет само меню.
+        // Снова открыли с оставшейся над игрой панели — она уже поднята.
+        self.linger = None;
         if self.raised_bars.is_empty() {
             let fg = unsafe { GetForegroundWindow() };
-            self.rude = winutil::taskbar_over_fullscreen(fg);
+            self.raised_over = fg.0 as isize;
+            winutil::taskbar_over_fullscreen(fg, &mut self.rude);
             self.raised_bars = winutil::raise_taskbars(fg);
         }
         winutil::cloak(self.hwnd, true);
@@ -657,16 +662,63 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
         }
+        self.support_show((x, y, w));
         self.start_buttons_repaint();
         if !self.raised_bars.is_empty() {
             // Проводник опускает панель обратно под игру — поднимаем, пока меню открыто.
             unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_RAISE, 200, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_RAISE, 100, None);
             }
         }
         if self.apps_time.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
             self.load_apps();
         }
+    }
+
+    /// Меню потеряло фокус: щёлкнули мимо него, может быть — по панели задач над игрой. Панель остаётся
+    /// поднятой, пока ею пользуются; иначе она исчезла бы раньше, чем щелчок сработает.
+    fn hide_unfocused(&mut self) {
+        if self.visible && !self.raised_bars.is_empty() {
+            self.linger = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_RAISE, 100, None);
+            }
+        }
+        self.hide();
+    }
+
+    /// Держит панели задач над игрой. `false` — больше не нужно.
+    fn raise_tick(&mut self) -> bool {
+        if self.raised_bars.is_empty() {
+            return false;
+        }
+        if !self.visible {
+            let Some(since) = self.linger else { return false };
+            let ms = since.elapsed().as_millis() as u64;
+            let front = winutil::front(self.raised_over);
+            match winutil::linger(front, winutil::cursor_over(&self.raised_bars), winutil::mouse_pressed(), ms) {
+                winutil::Linger::Keep => {}
+                next => {
+                    self.release_bars(next == winutil::Linger::Lower);
+                    return false;
+                }
+            }
+        }
+        if !winutil::reraise_taskbars(&self.raised_bars, self.raised_over) {
+            // Проводник не пускает панель наверх: игру снова сделали активной или над ней появилось ещё одно
+            // окно на весь экран.
+            winutil::taskbar_over_fullscreen(HWND(self.raised_over as *mut _), &mut self.rude);
+        }
+        true
+    }
+
+    /// Игра для Проводника снова «на весь экран»; `lower` — сразу опустить под неё панели задач.
+    fn release_bars(&mut self, lower: bool) {
+        self.linger = None;
+        let bars = std::mem::take(&mut self.raised_bars);
+        winutil::lower_taskbars(if lower { &bars } else { &[] }, self.raised_over);
+        winutil::taskbar_back(&std::mem::take(&mut self.rude));
+        self.start_buttons_sync();
     }
 
     pub(crate) fn hide(&mut self) {
@@ -683,10 +735,9 @@ impl App {
         self.close_folder_quiet();
         self.close_panel();
         self.visible = false;
-        let bars = std::mem::take(&mut self.raised_bars);
-        winutil::lower_taskbars(&bars);
-        if let Some(fg) = self.rude.take() {
-            winutil::taskbar_back(fg);
+        self.support_hide();
+        if self.linger.is_none() {
+            self.release_bars(true);
         }
         self.input = None;
         self.press = None;
@@ -720,10 +771,6 @@ impl App {
             self.ignore_esc_until = Some(Instant::now() + Duration::from_millis(400));
         }
         self.show();
-        if self.rects_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-            self.rects_at = Some(Instant::now());
-            hooks::refresh_start_rects();
-        }
     }
 
     /// Ярлыки этой страницы, наложенные на другие (рамки групп не считаются).
@@ -2707,7 +2754,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 t.add();
             }
         });
-        hooks::refresh_start_rects();
         return LRESULT(0);
     }
     match msg {
@@ -2758,22 +2804,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let to = HWND(lp.0 as *mut _);
-                let done = with_app(|a| {
-                    // Фокус ушёл в окно настроек — меню остаётся.
-                    if a.ours(to) {
-                        return;
-                    }
-                    // В режиме правки меню не закрывается: можно перетаскивать файлы из Проводника.
-                    // Сразу после запуска с «не закрывать» фокус уходит к новой программе — это не повод закрываться.
-                    if a.modal == 0 && !a.edit && !a.holding() {
-                        a.hide();
-                    }
-                });
-                if done.is_none() {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_APP_DEACTIVATE, WPARAM(0), LPARAM(0));
-                    }
+                // Прятать меню прямо сейчас нельзя: фокус ещё переходит, и Windows отдала бы его следующему окну —
+                // игре под меню, — а щелчок по панели задач пропал бы. Решаем, когда фокус уже перешёл.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_DEACTIVATE, WPARAM(0), LPARAM(0));
                 }
             }
             // Дальше — обработка по умолчанию: при активации окно получает фокус клавиатуры.
@@ -2781,13 +2815,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_APP_DEACTIVATE => {
             let busy = with_app(|a| {
                 let fg = unsafe { GetForegroundWindow() };
-                if a.visible && a.modal == 0 && !a.edit && !a.holding() && !a.ours(fg) {
-                    a.hide();
+                // Фокус ушёл в окно настроек или другое своё окно — меню остаётся. В режиме правки тоже: можно
+                // перетаскивать файлы из Проводника. И сразу после запуска с «не закрывать».
+                if !a.visible || a.modal != 0 || a.edit || a.holding() || a.ours(fg) {
+                    a.focus_wait = 0;
+                    return false;
                 }
+                // Впереди пока никого: фокус ещё переходит.
+                if fg.is_invalid() && a.focus_wait < 10 {
+                    a.focus_wait += 1;
+                    return true;
+                }
+                a.focus_wait = 0;
+                a.hide_unfocused();
+                false
             });
-            if busy.is_none() {
+            if busy != Some(false) {
                 unsafe {
-                    let _ = SetTimer(Some(hwnd), TIMER_DEACT, 150, None);
+                    let _ = SetTimer(Some(hwnd), TIMER_DEACT, 30, None);
                 }
             }
             return LRESULT(0);
@@ -2850,22 +2895,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 TIMER_FLING => {
                     with_app(|a| a.fling_tick());
                 }
-                TIMER_SUPPORT => {
-                    unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_SUPPORT, 600_000, None);
-                    }
-                    with_app(|a| a.support_check());
-                }
                 TIMER_RAISE => {
-                    let busy = with_app(|a| {
-                        if a.visible && !a.raised_bars.is_empty() {
-                            winutil::reraise_taskbars(&a.raised_bars);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if busy != Some(false) {
+                    if with_app(|a| a.raise_tick()) == Some(false) {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_RAISE);
                         }
@@ -2930,9 +2961,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => return LRESULT(0),
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            hooks::refresh_start_rects();
-        }
         WM_CLOSE => {
             with_app(|a| a.hide());
             return LRESULT(0);

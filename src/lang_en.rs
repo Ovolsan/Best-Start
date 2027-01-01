@@ -293,6 +293,7 @@ pub static EN: &[(&str, &str)] = &[
     ("Мой стиль {}", "My style {}"),
     ("Сохранено: {}", "Saved: {}"),
     ("Поддержать автора Best Start", "Support the author of Best Start"),
+    ("Программа бесплатная. Если она вам помогает, можно поддержать её на Patreon.", "The app is free. If it helps you, you can support it on Patreon."),
     ("Позже", "Later"),
     ("Никогда", "Never"),
     ("версия выпуск о программе обновление github поддержка автор patreon version about support", "version release about update github support author patreon версия"),

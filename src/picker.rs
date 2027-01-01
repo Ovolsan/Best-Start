@@ -774,6 +774,7 @@ impl App {
             || self.folder.as_ref().is_some_and(|f| f.hwnd == h)
             || self.picker.as_ref().is_some_and(|p| p.hwnd == h || p.eyedrop.as_ref().is_some_and(|d| d.hwnd == h))
             || self.is_start_button(h)
+            || self.support.as_ref().is_some_and(|b| b.hwnd == h)
     }
 }
 

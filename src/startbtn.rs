@@ -29,10 +29,11 @@ pub struct Btn {
     /// Указатель над кнопкой и нажата ли она.
     hover: bool,
     down: bool,
-    /// Цвет панели задач под кнопкой (BGR), чтобы закрыть кнопку Windows.
-    bg: u32,
-    bg_at: f64,
-    drawn: Option<(u8, u32, i32, i32)>,
+    /// Столбец панели задач рядом с кнопкой (BGR сверху вниз): им закрыта кнопка Windows.
+    /// Пусто — панель ещё ни разу не была видна, и кнопка не показывается.
+    bg: Vec<u32>,
+    shown: bool,
+    drawn: Option<(u8, i32, i32)>,
 }
 
 /// Папки с картинками кнопки: в папке настроек и рядом с программой.
@@ -78,58 +79,56 @@ fn states(w: u32, h: u32) -> u32 {
     if h % 3 == 0 && h / 3 > 0 && (h / 3) as f32 <= w as f32 * 2.5 { 3 } else { 1 }
 }
 
-/// Цвет, который чаще всего встречается в строке панели задач (у верхнего края, где нет значков).
-fn bar_color(bar: HWND, skip: &[RECT]) -> u32 {
+/// Столбец панели задач вплотную к кнопке. `None` — его сейчас закрывает другое окно (игра, меню, список):
+/// тогда цвет остаётся прежним. Раньше цвет брался со всей верхней строки панели раз в 4 секунды,
+/// и в него попадали чужие окна и подсветка значков — фон под кнопкой менялся сам по себе.
+fn bar_column(bar: HWND, btn: &RECT) -> Option<Vec<u32>> {
     unsafe {
         let mut r = RECT::default();
-        if GetWindowRect(bar, &mut r).is_err() || r.right <= r.left {
-            return 0x1c1c1c;
+        GetWindowRect(bar, &mut r).ok()?;
+        let h = btn.bottom - btn.top;
+        let x = if btn.right < r.right { btn.right } else { btn.left - 1 };
+        if h <= 0 || x < r.left {
+            return None;
         }
-        let w = r.right - r.left;
-        let y = r.top + 3.min((r.bottom - r.top) / 2);
+        for y in [btn.top, btn.top + h / 2, btn.bottom - 1] {
+            if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != bar {
+                return None;
+            }
+        }
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, 1);
+        let bmp = CreateCompatibleBitmap(screen, 1, h);
         let old = SelectObject(mem, bmp.into());
-        let _ = BitBlt(mem, 0, 0, w, 1, Some(screen), r.left, y, SRCCOPY);
-        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -1, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-        let mut px = vec![0u32; w as usize];
-        GetDIBits(mem, bmp, 0, 1, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        let ok = BitBlt(mem, 0, 0, 1, h, Some(screen), x, btn.top, SRCCOPY).is_ok();
         SelectObject(mem, old);
+        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 1, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u32; h as usize];
+        let got = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-        for (k, c) in px.iter().enumerate() {
-            let x = r.left + k as i32;
-            if skip.iter().any(|s| x >= s.left && x < s.right) {
-                continue;
-            }
-            *counts.entry(c & 0xFFFFFF).or_default() += 1;
-        }
-        // В DIB порядок BGR — для окна нужен он же.
-        counts.into_iter().max_by_key(|(_, n)| *n).map(|(c, _)| c).unwrap_or(0x1c1c1c)
+        (ok && got == h).then(|| px.into_iter().map(|c| c & 0xFFFFFF).collect())
     }
+}
+
+/// Цвета отличаются заметно глазу (зерно размытого фона панели не в счёт).
+fn differs(a: &[u32], b: &[u32]) -> bool {
+    a.len() != b.len() || a.iter().zip(b).any(|(a, b)| [0, 8, 16].iter().any(|s| ((a >> s) & 0xFF).abs_diff((b >> s) & 0xFF) > 2))
 }
 
 impl App {
     /// Включить, выключить или обновить свою кнопку «Пуск» после смены настроек.
     pub(crate) fn start_buttons_update(&mut self) {
         let on = !self.layout.settings.start_button.is_empty() && self.start_image_path().is_some_and(|p| p.exists());
-        let was = hooks::OVERLAY.swap(on, Ordering::Relaxed);
-        if on && !self.start_poller {
-            self.start_poller = true;
-            hooks::start_button_poller(self.hwnd, WM_APP_BARS);
-        }
+        hooks::OVERLAY.store(on, Ordering::Relaxed);
         if !on {
             for b in self.start_btns.drain(..) {
                 unsafe {
                     let _ = DestroyWindow(b.hwnd);
                 }
             }
-            if was {
-                hooks::refresh_start_rects();
-            }
+            self.start_buttons_shown();
         } else {
             self.start_img = None;
             for b in &mut self.start_btns {
@@ -148,6 +147,13 @@ impl App {
         Some(if p.is_absolute() { p } else { self.dir.join("StartButtons").join(p) })
     }
 
+    /// Сообщить перехвату мыши, какие кнопки на экране: остальные щелчки по «Пуску» ловит он.
+    fn start_buttons_shown(&self) {
+        if let Ok(mut g) = hooks::OVERLAY_SHOWN.lock() {
+            *g = self.start_btns.iter().filter(|b| b.shown).map(|b| b.rect).collect();
+        }
+    }
+
     /// Панели задач сдвинулись или появились: кнопки — следом.
     pub(crate) fn start_buttons_sync(&mut self) {
         if !hooks::OVERLAY.load(Ordering::Relaxed) {
@@ -156,7 +162,7 @@ impl App {
         let bars = hooks::BARS.lock().map(|g| g.clone()).unwrap_or_default();
         // Кнопки панелей, которых больше нет (Проводник перезапустился), — убрать.
         self.start_btns.retain(|b| {
-            let keep = bars.iter().any(|(bar, _)| *bar == b.bar);
+            let keep = bars.iter().any(|(bar, _)| *bar == b.bar) && unsafe { IsWindow(Some(b.hwnd)) }.as_bool();
             if !keep {
                 unsafe {
                     let _ = DestroyWindow(b.hwnd);
@@ -165,34 +171,37 @@ impl App {
             keep
         });
         let fg = unsafe { GetForegroundWindow() };
-        let fs_mon = (crate::winutil::fullscreen(fg) && !self.visible).then(|| unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) });
+        let fs_mon = (crate::winutil::fullscreen(fg) && !self.visible && self.raised_bars.is_empty()).then(|| unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) });
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
         for (bar, rect) in bars {
             let bar_h = HWND(bar as *mut _);
             if !self.start_btns.iter().any(|b| b.bar == bar) {
+                // Проводник ещё запускается: окно с таким владельцем заставило бы ждать и нас.
+                if unsafe { IsHungAppWindow(bar_h) }.as_bool() {
+                    continue;
+                }
                 // Окно принадлежит панели задач: держится над ней, но не над всем экраном.
                 let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST, CLASS, w!("Best Start"), WS_POPUP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, Some(bar_h), None, hinst, None) }) else {
                     continue;
                 };
-                self.start_btns.push(Btn { hwnd, bar, rect: RECT::default(), hover: false, down: false, bg: 0, bg_at: -1e9, drawn: None });
+                self.start_btns.push(Btn { hwnd, bar, rect: RECT::default(), hover: false, down: false, bg: Vec::new(), shown: false, drawn: None });
             }
             let hide = unsafe { !IsWindowVisible(bar_h).as_bool() } || fs_mon.is_some_and(|m| unsafe { MonitorFromWindow(bar_h, MONITOR_DEFAULTTONEAREST) } == m);
-            let now = crate::winutil::now_ms();
             let b = self.start_btns.iter_mut().find(|b| b.bar == bar).unwrap();
-            let moved = b.rect != rect;
-            if moved || now - b.bg_at > 4000.0 {
-                // Цвет панели — без своих кнопок (они закрывают кусок панели).
-                let skip: Vec<RECT> = vec![rect, b.rect];
-                b.bg = bar_color(bar_h, &skip);
-                b.bg_at = now;
-            }
-            if moved {
+            if b.rect != rect {
                 // Кнопка сдвинулась (панель по центру) — перерисовать на новом месте.
                 b.drawn = None;
             }
+            if !hide {
+                if let Some(c) = bar_column(bar_h, &rect).filter(|c| differs(c, &b.bg)) {
+                    b.bg = c;
+                    b.drawn = None;
+                }
+            }
             b.rect = rect;
             let hwnd = b.hwnd;
-            if hide {
+            b.shown = !hide && !b.bg.is_empty();
+            if !b.shown {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -203,19 +212,20 @@ impl App {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
+        self.start_buttons_shown();
     }
 
     /// Нарисовать кнопку в нужном состоянии (если что-то поменялось).
     pub(crate) fn paint_start_button(&mut self, hwnd: HWND) {
         let visible = self.visible;
         let Some(k) = self.start_btns.iter().position(|b| b.hwnd == hwnd) else { return };
-        let (rect, bg, hover, down) = { let b = &self.start_btns[k]; (b.rect, b.bg, b.hover, b.down) };
+        let (rect, bg, hover, down) = { let b = &self.start_btns[k]; (b.rect, b.bg.clone(), b.hover, b.down) };
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || bg.is_empty() {
             return;
         }
         let state: u8 = if down || visible { 2 } else if hover { 1 } else { 0 };
-        if self.start_btns[k].drawn == Some((state, bg, w, h)) {
+        if self.start_btns[k].drawn == Some((state, w, h)) {
             return;
         }
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -232,11 +242,13 @@ impl App {
             let img = crate::images::load(&path.to_string_lossy(), &self.dir, sw, sh * n, crate::config::Fit::Stretch);
             self.start_img = img.map(|i| (key.clone(), i));
         }
-        // Холст кнопки: цвет панели, по центру — кадр картинки.
+        // Холст кнопки: продолжение панели, по центру — кадр картинки.
         let mut px = vec![0u8; (w * h * 4) as usize];
-        let (b0, g0, r0) = ((bg & 0xFF) as u8, ((bg >> 8) & 0xFF) as u8, ((bg >> 16) & 0xFF) as u8);
-        for p in px.chunks_exact_mut(4) {
-            p.copy_from_slice(&[b0, g0, r0, 255]);
+        for (y, row) in px.chunks_exact_mut(w as usize * 4).enumerate() {
+            let c = bg[y.min(bg.len() - 1)];
+            for p in row.chunks_exact_mut(4) {
+                p.copy_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8, 255]);
+            }
         }
         if let Some((_, img)) = &self.start_img {
             let frame = (state as u32).min(n - 1);
@@ -261,7 +273,7 @@ impl App {
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
         }
-        self.start_btns[k].drawn = Some((state, bg, w, h));
+        self.start_btns[k].drawn = Some((state, w, h));
     }
 
     /// Меню открылось или закрылось: кнопка показывает «нажато», пока открыто.
@@ -369,4 +381,16 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         return r;
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_is_ignored_but_real_change_is_not() {
+        assert!(!differs(&[0x10393d, 0x0f383c], &[0x0f383c, 0x10393e]));
+        assert!(differs(&[0x10393d], &[0x1c1c1c]));
+        assert!(differs(&[0x10393d], &[]));
+    }
 }

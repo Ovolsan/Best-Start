@@ -1,6 +1,6 @@
-//! Просьба поддержать автора, как в Cloudgram: через сутки после первого запуска сверху по центру
-//! экрана появляется плашка с тремя кнопками — Patreon, «Позже» (снова через 48 часов, и так
-//! каждый раз) и «Никогда».
+//! Просьба поддержать автора — часть меню «Пуск»: полоса над ним, которая появляется и прячется вместе
+//! с меню. Первый раз — через сутки после первого запуска. «Позже» — снова через 48 часов, «Никогда» — больше
+//! не показывать. Сама по себе, на рабочем столе, не появляется.
 
 use crate::app::App;
 use crate::gfx::{Rect, Target, Text};
@@ -16,13 +16,14 @@ pub const PATREON: &str = "https://www.patreon.com/cw/Ovolya";
 const HOUR: u64 = 3_600_000;
 const FIRST: u64 = 24 * HOUR;
 const LATER: u64 = 48 * HOUR;
-const W: f32 = 560.0;
-const H: f32 = 52.0;
+const H: f32 = 92.0;
 
 pub struct Banner {
     pub hwnd: HWND,
     target: Option<Target>,
     scale: f32,
+    /// Ширина — как у меню.
+    w: f32,
     hover: Option<usize>,
 }
 
@@ -31,15 +32,15 @@ fn now() -> u64 {
 }
 
 /// Кнопки плашки: Patreon, «Позже», «Никогда».
-fn buttons() -> [Rect; 3] {
-    let (bw, gap) = (96.0, 6.0);
-    let r = W - 10.0;
-    [2.0, 1.0, 0.0].map(|k| Rect::xywh(r - (k + 1.0) * bw - k * gap, 10.0, bw, H - 20.0))
+fn buttons(w: f32) -> [Rect; 3] {
+    let gap = 6.0;
+    let bw = ((w - 24.0 - 2.0 * gap) / 3.0).min(120.0);
+    [0.0, 1.0, 2.0].map(|k| Rect::xywh(12.0 + k * (bw + gap), H - 36.0, bw, 26.0))
 }
 
 impl App {
-    /// Раз в несколько минут: не пора ли попросить о поддержке.
-    pub(crate) fn support_check(&mut self) {
+    /// Меню открылось на месте `(x, y)` шириной `w` точек экрана: пора ли показать над ним просьбу.
+    pub(crate) fn support_show(&mut self, (x, y, w): (i32, i32, i32)) {
         let t = now();
         let st = &mut self.state;
         if st.support_first == 0 {
@@ -51,36 +52,34 @@ impl App {
         if st.support_never || t < st.support_next || self.support.is_some() {
             return;
         }
-        // Над игрой на весь экран не показываем — подождём.
-        if winutil::fullscreen(unsafe { GetForegroundWindow() }) {
-            return;
-        }
-        self.support_show();
-    }
-
-    fn support_show(&mut self) {
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
-        let (_, work) = winutil::monitor_at(POINT { x: 0, y: 0 });
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96);
-        let k = dpi as f32 / 96.0;
-        let (w, h) = ((W * k).round() as i32, (H * k).round() as i32);
-        let x = (work.left + work.right - w) / 2;
-        let y = work.top + (12.0 * k) as i32;
-        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS, w!("Best Start"), WS_POPUP, x, y, w, h, None, None, hinst, None) }) else { return };
+        let k = self.scale;
+        let h = (H * k).round() as i32;
+        let (_, work) = winutil::monitor_at(POINT { x: x + w / 2, y });
+        // Над меню нет места (оно сверху или во весь экран) — поверх его верхнего края.
+        let y = (y - h).max(work.top);
+        // Окно принадлежит меню: всегда над ним и вместе с ним.
+        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLASS, w!("Best Start"), WS_POPUP, x, y, w, h, Some(self.hwnd), None, hinst, None) }) else { return };
         let th = self.th();
-        winutil::style_window(hwnd, th.line, winutil::Backdrop::None, true);
-        self.support = Some(Banner { hwnd, target: None, scale: k, hover: None });
+        winutil::style_window(hwnd, th.line, winutil::Backdrop::None, self.layout.settings.style.round_window());
+        self.support = Some(Banner { hwnd, target: None, scale: k, w: w as f32 / k, hover: None });
+        self.support_render();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
-    fn support_close(&mut self, next: Option<u64>, never: bool) {
+    /// Меню закрылось — просьба вместе с ним; пока на неё не ответили, она будет и в следующий раз.
+    pub(crate) fn support_hide(&mut self) {
         if let Some(b) = self.support.take() {
             unsafe {
                 let _ = DestroyWindow(b.hwnd);
             }
         }
+    }
+
+    fn support_close(&mut self, next: Option<u64>, never: bool) {
+        self.support_hide();
         if let Some(n) = next {
             self.state.support_next = n;
         }
@@ -93,18 +92,19 @@ impl App {
     fn support_render(&mut self) {
         let Some(b) = &mut self.support else { return };
         if b.target.is_none() {
-            let (w, h) = ((W * b.scale).round() as u32, (H * b.scale).round() as u32);
+            let (w, h) = ((b.w * b.scale).round() as u32, (H * b.scale).round() as u32);
             b.target = Target::new(&self.gfx, b.hwnd, w, h, 96.0 * b.scale).ok();
         }
         let b = self.support.as_ref().unwrap();
         let Some(t) = &b.target else { return };
         let th = self.th();
-        let hover = b.hover;
+        let (hover, w) = (b.hover, b.w);
         let ok = t.draw(&self.gfx, |p| {
-            p.fill(Rect::xywh(0.0, 0.0, W, H), th.panel);
-            p.text("\u{2665}", Rect::xywh(12.0, 0.0, 24.0, H), &Text::new(18.0, [0.93, 0.33, 0.42, 1.0]).center());
-            let btns = buttons();
-            p.text(tr("Поддержать автора Best Start"), Rect { l: 40.0, r: btns[0].l - 8.0, t: 0.0, b: H }, &Text::new(13.0, th.text).bold(true));
+            p.fill(Rect::xywh(0.0, 0.0, w, H), th.panel);
+            p.text("\u{2665}", Rect::xywh(8.0, 6.0, 28.0, 22.0), &Text::new(17.0, [0.93, 0.33, 0.42, 1.0]).center());
+            let btns = buttons(w);
+            p.text(tr("Поддержать автора Best Start"), Rect { l: 38.0, r: w - 10.0, t: 6.0, b: 28.0 }, &Text::new(13.0, th.text).bold(true));
+            p.text(tr("Программа бесплатная. Если она вам помогает, можно поддержать её на Patreon."), Rect { l: 12.0, r: w - 10.0, t: 28.0, b: 50.0 }, &Text::new(12.0, th.muted));
             let labels = ["Patreon", tr("Позже"), tr("Никогда")];
             for (k, r) in btns.iter().enumerate() {
                 let main = k == 0;
@@ -134,7 +134,7 @@ impl App {
                 let _ = ScreenToClient(b.hwnd, &mut pt);
             }
             let (x, y) = (pt.x as f32 / b.scale, pt.y as f32 / b.scale);
-            buttons().iter().position(|r| r.contains(x, y))
+            buttons(b.w).iter().position(|r| r.contains(x, y))
         };
         match msg {
             WM_POINTERUPDATE => {

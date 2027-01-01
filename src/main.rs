@@ -12,6 +12,7 @@ mod hooks;
 mod images;
 mod lang;
 mod lang_en;
+mod log;
 mod menus;
 mod picker;
 mod settings;
@@ -51,6 +52,8 @@ fn main() {
         app::fatal(&lang::trf("Не удалось создать папку настроек {}:\n{}", &[&config.display(), &e]));
         return;
     }
+    log::init(&config);
+    log::line(&format!("запуск, выпуск {}, права администратора: {}", winutil::VERSION, winutil::elevated()));
     if let Err(e) = app::run(config, edit, from_task) {
         app::fatal(&lang::trf("Не удалось запустить Best Start:\n{}", &[&e]));
     }

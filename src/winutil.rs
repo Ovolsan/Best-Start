@@ -627,7 +627,11 @@ pub fn fullscreen(hwnd: HWND) -> bool {
         return false;
     }
     let class = class_of(hwnd);
-    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+    // Переключатель Alt+Tab, обзор задач, обычный «Пуск» и поиск тоже бывают во весь экран, но панель задач не прячут.
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "ForegroundStaging" | "Windows.UI.Core.CoreWindow"
+    ) {
         return false;
     }
     unsafe {
@@ -692,30 +696,122 @@ pub fn raise_taskbars(fg: HWND) -> Vec<isize> {
             }
         }
     }
-    reraise_taskbars(&out);
+    reraise_taskbars(&out, fg.0 as isize);
     out
 }
 
 static WAS_LOW: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 
-/// Поднять панели ещё раз: Проводник сам опускает их под игру, пока та на весь экран.
-pub fn reraise_taskbars(bars: &[isize]) {
+/// Поднять панели, если Проводник опустил их под игру. Панель, которая и так сверху, не трогаем:
+/// иначе она перекрывала бы свои же списки и подсказки.
+/// `false` — Проводник не дал поднять панель: SetWindowPos отвечает успехом, но панель остаётся внизу.
+pub fn reraise_taskbars(bars: &[isize], game: isize) -> bool {
+    let up = |bar: HWND| unsafe { GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 && IsWindowVisible(bar).as_bool() && above(bar, HWND(game as *mut _)) };
+    let mut refused = false;
     for &b in bars {
         let bar = HWND(b as *mut _);
         unsafe {
+            if up(bar) {
+                continue;
+            }
             let _ = ShowWindow(bar, SW_SHOWNA);
             let _ = SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        refused |= !up(bar);
+    }
+    !refused
+}
+
+/// Окно `a` лежит выше окна `b`.
+fn above(a: HWND, b: HWND) -> bool {
+    let mut w = b;
+    for _ in 0..4000 {
+        match unsafe { GetWindow(w, GW_HWNDPREV) } {
+            Ok(h) if h == a => return true,
+            Ok(h) if !h.is_invalid() => w = h,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Кто впереди после закрытия меню, открытого над игрой.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Front {
+    /// Никто: фокус как раз переходит.
+    Nobody,
+    Game,
+    /// Панель задач, её меню и списки, часы, громкость.
+    Shell,
+    /// Другая программа, которую открыли с панели задач.
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Linger {
+    /// Панель остаётся над игрой.
+    Keep,
+    /// Вернулись в игру: панель — под неё.
+    Lower,
+    /// Открыли другую программу: дальше панелью занимается Проводник.
+    Release,
+}
+
+/// Что делать с панелью задач над игрой, когда меню потеряло фокус `ms` миллисекунд назад.
+/// Как у обычного «Пуска»: щелчок по панели закрывает меню, но панель остаётся, пока не вернутся в игру.
+pub fn linger(front: Front, over_bar: bool, pressed: bool, ms: u64) -> Linger {
+    match front {
+        Front::Shell => Linger::Keep,
+        Front::Nobody if ms < 3000 => Linger::Keep,
+        // Меню прячется, и фокус на миг достаётся игре, а щелчок по панели ещё не закончен.
+        Front::Game if over_bar && (pressed || ms < 700) => Linger::Keep,
+        Front::Nobody | Front::Game => Linger::Lower,
+        Front::Other => Linger::Release,
     }
 }
 
+pub fn front(game: isize) -> Front {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return Front::Nobody;
+    }
+    if fg.0 as isize == game {
+        return Front::Game;
+    }
+    let exe = exe_of_pid(pid_of(fg)).unwrap_or_default().to_lowercase();
+    let folder = matches!(class_of(fg).as_str(), "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW");
+    match exe.as_str() {
+        "explorer.exe" if !folder => Front::Shell,
+        "shellexperiencehost.exe" | "shellhost.exe" | "startmenuexperiencehost.exe" | "searchhost.exe" | "textinputhost.exe" => Front::Shell,
+        _ => Front::Other,
+    }
+}
+
+/// Указатель над одной из этих панелей.
+pub fn cursor_over(bars: &[isize]) -> bool {
+    let pt = cursor();
+    bars.iter().any(|&b| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(HWND(b as *mut _), &mut r).is_ok() && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom }
+    })
+}
+
+pub fn mouse_pressed() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
 /// Меню закрылось: панели, поднятые над игрой, — обратно (игра снова закроет их, как было).
-pub fn lower_taskbars(bars: &[isize]) {
+pub fn lower_taskbars(bars: &[isize], game: isize) {
     let low = WAS_LOW.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
     // Панель, которая и так была поверх всех (обычный рабочий стол), не трогаем.
     for &b in bars.iter().filter(|b| low.contains(b)) {
+        let (bar, game, flags) = (HWND(b as *mut _), HWND(game as *mut _), SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         unsafe {
-            let _ = SetWindowPos(HWND(b as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(bar, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            // Снятое «поверх всех» оставляет панель над всеми обычными окнами, и над игрой тоже: кладём её под игру.
+            if GetForegroundWindow() == game && GetWindowLongW(game, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                let _ = SetWindowPos(bar, Some(game), 0, 0, 0, 0, flags);
+            }
         }
     }
 }
@@ -760,36 +856,67 @@ fn shell_broadcast(wp: usize, lp: isize) {
     }
 }
 
-/// Меню открывается над окном `fg` на весь экран: Проводник перестаёт прятать под ним панель задач.
-/// Возвращает окно, которое пометили (чтобы потом вернуть как было).
-pub fn taskbar_over_fullscreen(fg: HWND) -> Option<isize> {
-    if !fullscreen(fg) {
-        return None;
-    }
-    unsafe {
-        if GetPropW(fg, NON_RUDE).0.is_null() {
-            let _ = SetPropW(fg, NON_RUDE, Some(HANDLE(-1isize as *mut _)));
-        } else {
-            // Уже помечено кем-то другим — ничего не меняем и потом не снимаем.
-            return None;
+/// Видимые окна во весь монитор, на котором стоит `game`. Кроме самой игры это бывают прозрачные окна
+/// поверх неё (GeForce, Discord, RivaTuner, запись экрана): Проводник прячет панель задач и под ними.
+fn fullscreen_around(game: HWND) -> Vec<HWND> {
+    extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let out = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
+        let mut cloaked = 0u32;
+        unsafe {
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+            if IsWindowVisible(h).as_bool() && cloaked == 0 && !IsIconic(h).as_bool() && pid_of(h) != std::process::id() && fullscreen(h) {
+                out.push(h);
+            }
         }
+        true.into()
     }
-    shell_broadcast(HSHELL_FULLSCREEN_EXIT, fg.0 as isize);
-    shell_broadcast(HSHELL_MONITORCHANGED, 0);
-    Some(fg.0 as isize)
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+        let mon = MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST);
+        all.retain(|h| MonitorFromWindow(*h, MONITOR_DEFAULTTONEAREST) == mon);
+    }
+    all
 }
 
-/// Меню закрылось: окно снова «на весь экран» для Проводника, панель уходит под него.
-pub fn taskbar_back(fg: isize) {
-    let h = HWND(fg as *mut _);
-    unsafe {
-        if !IsWindow(Some(h)).as_bool() {
-            return;
-        }
-        let _ = RemovePropW(h, NON_RUDE);
+/// Меню открывается над окном `fg` на весь экран: Проводник перестаёт прятать под ним панель задач.
+/// Помеченные окна добавляются в `marked`, чтобы потом вернуть как было. Можно звать ещё раз, пока меню
+/// открыто: помечает новые окна и напоминает Проводнику про старые.
+pub fn taskbar_over_fullscreen(fg: HWND, marked: &mut Vec<isize>) {
+    if !fullscreen(fg) {
+        return;
     }
-    if fullscreen(h) {
-        shell_broadcast(HSHELL_FULLSCREEN_ENTER, fg);
+    for h in fullscreen_around(fg) {
+        let key = h.0 as isize;
+        unsafe {
+            // Помеченное кем-то другим не трогаем и потом не снимаем.
+            if !marked.contains(&key) && GetPropW(h, NON_RUDE).0.is_null() && SetPropW(h, NON_RUDE, Some(HANDLE(-1isize as *mut _))).is_ok() {
+                marked.push(key);
+            }
+        }
+    }
+    for &h in marked.iter() {
+        shell_broadcast(HSHELL_FULLSCREEN_EXIT, h);
+    }
+    shell_broadcast(HSHELL_MONITORCHANGED, 0);
+}
+
+/// Меню закрылось: окна снова «на весь экран» для Проводника, панель уходит под них.
+pub fn taskbar_back(marked: &[isize]) {
+    if marked.is_empty() {
+        return;
+    }
+    for &key in marked {
+        let h = HWND(key as *mut _);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                continue;
+            }
+            let _ = RemovePropW(h, NON_RUDE);
+        }
+        if fullscreen(h) {
+            shell_broadcast(HSHELL_FULLSCREEN_ENTER, key);
+        }
     }
     shell_broadcast(HSHELL_MONITORCHANGED, 0);
 }
@@ -798,5 +925,29 @@ pub fn taskbar_back(fg: isize) {
 pub fn mark_non_rude(h: HWND) {
     unsafe {
         let _ = SetPropW(h, NON_RUDE, Some(HANDLE(-1isize as *mut _)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_stays_over_game_while_it_is_used() {
+        // Щелчок по панели: фокус у неё, у её списка (ПКМ) или ещё ни у кого.
+        assert_eq!(linger(Front::Shell, true, true, 0), Linger::Keep);
+        assert_eq!(linger(Front::Shell, false, false, 60_000), Linger::Keep);
+        assert_eq!(linger(Front::Nobody, true, false, 100), Linger::Keep);
+        // Фокус на миг вернулся игре, а кнопка мыши ещё нажата над панелью.
+        assert_eq!(linger(Front::Game, true, true, 5000), Linger::Keep);
+        assert_eq!(linger(Front::Game, true, false, 100), Linger::Keep);
+    }
+
+    #[test]
+    fn taskbar_goes_away_after_returning_to_game() {
+        assert_eq!(linger(Front::Game, false, true, 0), Linger::Lower);
+        assert_eq!(linger(Front::Game, true, false, 800), Linger::Lower);
+        assert_eq!(linger(Front::Nobody, false, false, 3000), Linger::Lower);
+        assert_eq!(linger(Front::Other, true, false, 100), Linger::Release);
     }
 }
